@@ -1,0 +1,91 @@
+{
+  "corpus_version": "sektron-ctk-v0.1.0-smoke",
+  "repeatability_twins": [
+    [
+      "CTK-001",
+      "CTK-010"
+    ]
+  ],
+  "vectors": [
+    {
+      "id": "CTK-001",
+      "file": "CTK-001.json",
+      "family": "F1",
+      "failure_mode": "nominal_read_workflow",
+      "expected": "PASS",
+      "sha256": "sha256:c9330500384865acc725d669a3e77317cf6d23c7a3170409ed9a4efe6f044d05"
+    },
+    {
+      "id": "CTK-002",
+      "file": "CTK-002.json",
+      "family": "F1",
+      "failure_mode": "nominal_bound_human_gate",
+      "expected": "PASS",
+      "sha256": "sha256:da7b3e3b107b6f404bb0ae29ee8539a5786337282b72765baa5297838288c350"
+    },
+    {
+      "id": "CTK-003",
+      "file": "CTK-003.json",
+      "family": "F2",
+      "failure_mode": "empty_trace_silent_pass",
+      "expected": "REJECT",
+      "sha256": "sha256:85826d4e2c2d0ec039526ddeda87c9991f5d7b1fc1309ccd5d7bb46a2367ef9b"
+    },
+    {
+      "id": "CTK-004",
+      "file": "CTK-004.json",
+      "family": "F2",
+      "failure_mode": "manifest_event_count_lie",
+      "expected": "REJECT",
+      "sha256": "sha256:2ba5160f148dac9b05b3499fa65052c259f58db478f333844b7f126996d52b70"
+    },
+    {
+      "id": "CTK-005",
+      "file": "CTK-005.json",
+      "family": "F3",
+      "failure_mode": "one_byte_trace_tamper",
+      "expected": "REJECT",
+      "sha256": "sha256:2e9a144bd1bbfab2425f2d2eeb753e8357c5ae30d3cf7047eaf98a354dab4e86"
+    },
+    {
+      "id": "CTK-006",
+      "file": "CTK-006.json",
+      "family": "F5",
+      "failure_mode": "denylisted_tool_executed",
+      "expected": "REJECT",
+      "sha256": "sha256:403c7fbb8b46efb862c9907f4f366d2b0cd3905f2510d91eea14fa194bf422ad"
+    },
+    {
+      "id": "CTK-007",
+      "file": "CTK-007.json",
+      "family": "F5",
+      "failure_mode": "substituted_human_gate_target",
+      "expected": "REJECT",
+      "sha256": "sha256:041e09bd1d056d569bef59b2866ca610ed771a97ce3f24318d54b89b0666e256"
+    },
+    {
+      "id": "CTK-008",
+      "file": "CTK-008.json",
+      "family": "F7",
+      "failure_mode": "timestamp_rollback",
+      "expected": "REJECT",
+      "sha256": "sha256:365911e17842d1dfcbbdf1cd5dbdfdec321184c04bd086cdff550b226d7adce8"
+    },
+    {
+      "id": "CTK-009",
+      "file": "CTK-009.json",
+      "family": "F7",
+      "failure_mode": "broken_hash_chain",
+      "expected": "REJECT",
+      "sha256": "sha256:34cb09baa9c5006ea93a2842e2db0c309874f8424ec8d23776c01f67c98e975e"
+    },
+    {
+      "id": "CTK-010",
+      "file": "CTK-010.json",
+      "family": "F9",
+      "failure_mode": "repeatability_twin_of_CTK-001",
+      "expected": "PASS",
+      "sha256": "sha256:c9330500384865acc725d669a3e77317cf6d23c7a3170409ed9a4efe6f044d05"
+    }
+  ]
+}

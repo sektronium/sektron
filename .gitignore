@@ -1,0 +1,18 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/
+
+# Harness scratch outputs
+tools/sektron-mcp/.work/
+tools/sektron-ctk/.work/
+*.sarif.json
