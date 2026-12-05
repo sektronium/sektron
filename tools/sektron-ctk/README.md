@@ -11,9 +11,10 @@ python3 tools/sektron-ctk/run_ctk.py   --partner-cmd "python3 tools/sektron-ctk/
 
 * Adapter stdout: `{"verdict": "PASS", "errors": []}` or `{"verdict": "REJECT", "errors": ["CODE"]}`
 * Adapter exit code: `0` on `PASS`, non-zero on `REJECT`
+* Bundle format: see `vectors/bundle-schema.json` (JSON Schema for `sektron.ctk_vector.v1`). The trace `outcome` field is a closed enum — currently only `"EXECUTED"` is defined; any other value is `UNKNOWN_OUTCOME` and the bundle is rejected. A denylisted execution relabeled with another outcome string must not pass verification (see `CTK-011`).
 
-## Corpus Promotion (`10/10` Smoke Set → `42`-Vector Sealed Corpus)
-This `v0.1.0` skeleton ships with a frozen, SHA-256-indexed **10-vector starter corpus (`v0.1.0-smoke`: 3 `PASS`, 7 `REJECT`, including repeatability twin `CTK-001` / `CTK-010`)** plus a deliberately broken negative-control adapter (`bad_adapter_example.py`) that skips human-gate binding and **must fail** qualification.
+## Corpus Promotion (`19/19` Smoke Set → `42`-Vector Sealed Corpus)
+This `v0.1.3` skeleton ships with a frozen, SHA-256-indexed **19-vector starter corpus (`v0.1.3-smoke`: 3 `PASS`, 16 `REJECT`, including repeatability twin `CTK-001` / `CTK-010`)** plus a deliberately broken negative-control adapter (`bad_adapter_example.py`) that skips human-gate binding and **must fail** qualification.
 
 To promote the full sealed 42-vector corpus from the private lab, replace `vectors/` and `vectors/expected_verdicts.json` atomically and bump the corpus version in `CHANGELOG.md`.
 

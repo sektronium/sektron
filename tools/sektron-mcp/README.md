@@ -6,7 +6,7 @@ Black-box adversarial & compatibility harness for any `stdio` MCP server (Python
 
 ```bash
 # Intake / discovery mode against ANY stdio MCP server (no JSON editing required)
-python3 tools/sektron-mcp/sektron_mcp.py   --name my-server   --cmd "npx -y @modelcontextprotocol/server-everything"   --out report.md
+python3 tools/sektron-mcp/sektron_mcp.py   --name my-server   --cmd "npx -y @modelcontextprotocol/server-everything@2.4.0"   --out report.md
 
 # Manifest drift mode (fail-closed in CI)
 python3 tools/sektron-mcp/sektron_mcp.py   --manifest servers.json   --out docs/COMPATIBILITY.md   --fail-on-change

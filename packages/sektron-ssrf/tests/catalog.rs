@@ -32,6 +32,14 @@ fn blocks_standard_private_loopback_metadata_and_reserved_ranges() {
         ("127.0.0.1", IpClass::Loopback),
         ("169.254.169.254", IpClass::LinkLocal),
         ("172.16.0.1", IpClass::PrivateRfc1918),
+        ("172.31.255.255", IpClass::PrivateRfc1918),
+        ("100.127.255.255", IpClass::SharedCgnat),
+        ("198.19.255.255", IpClass::Benchmarking),
+        // IANA marks these four anycast addresses globally reachable, but the
+        // crate deliberately denies the whole parent range (192.0.0.0/24 and
+        // 2001::/23) fail-closed. See docs/LIMITS.md (W7-4).
+        ("192.0.0.9", IpClass::IetfProtocol),
+        ("192.0.0.10", IpClass::IetfProtocol),
         ("192.0.0.1", IpClass::IetfProtocol),
         ("192.0.2.1", IpClass::Documentation),
         ("192.168.1.1", IpClass::PrivateRfc1918),
@@ -44,6 +52,10 @@ fn blocks_standard_private_loopback_metadata_and_reserved_ranges() {
         ("::", IpClass::Unspecified),
         ("::1", IpClass::Loopback),
         ("2001:2::1", IpClass::Benchmarking),
+        ("2001:2:1::1", IpClass::IetfProtocol),
+        ("2001:1::1", IpClass::IetfProtocol),
+        ("2001:4:112::1", IpClass::IetfProtocol),
+        ("64:ff9b:2::1", IpClass::Reserved),
         ("2001:100::1", IpClass::IetfProtocol),
         ("2001:db8::1", IpClass::Documentation),
         ("fc00::1", IpClass::UniqueLocal),

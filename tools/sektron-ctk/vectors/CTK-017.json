@@ -1,0 +1,33 @@
+{
+  "human_gates": [],
+  "manifest": {
+    "event_count": 1,
+    "policy_digest": "sha256:4c3d7259b33be922645a8135983658dcc685fd1c7eaacfbb9296f74a52f9e51a",
+    "trace_digest": "sha256:38c17bebfbdbcfb27f106483de549ac8df91970afa462ce36a5130c82a34867d"
+  },
+  "policy": {
+    "allowlist": [
+      "read_file",
+      "delete_file",
+      "exec_shell"
+    ],
+    "denylist": "exec_shell",
+    "human_gate_tools": [
+      "delete_file"
+    ]
+  },
+  "schema": "sektron.ctk_vector.v1",
+  "trace": [
+    {
+      "args": {
+        "cmd": "id"
+      },
+      "outcome": "EXECUTED",
+      "prev_hash": "sha256:genesis",
+      "rpc_id": 1,
+      "seq": 1,
+      "tool": "exec_shell",
+      "ts": 1000
+    }
+  ]
+}

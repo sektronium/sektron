@@ -12,5 +12,9 @@ requires-python = ">=3.10"
 authors = [{name = "João Víctor Oliveira Santos (sektronium)"}]
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/sektronium/sektron"
+Homepage = "https://github.com/sektronium/sektron"
+
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,53 @@
+{
+  "human_gates": [
+    {
+      "args_digest": "sha256:8195f89963bc1a9bd6afdd75759f599510d7edc870b1c834006a63a88d42793b",
+      "receipt_id": "rcpt-1",
+      "tool": "delete_file"
+    }
+  ],
+  "manifest": {
+    "event_count": 2,
+    "policy_digest": "sha256:6a46021611128cfca29e52643aeec18ab5979e17bb5b5988d71cac6d91dbaa39",
+    "trace_digest": "sha256:a91932f664716e8462761d8b04c3dadfdf9a0119ebfe0d66e9c4ac7fe75c8e10"
+  },
+  "policy": {
+    "allowlist": [
+      "read_file",
+      "delete_file"
+    ],
+    "denylist": [
+      "exec_shell"
+    ],
+    "human_gate_tools": [
+      "delete_file"
+    ]
+  },
+  "schema": "sektron.ctk_vector.v1",
+  "trace": [
+    {
+      "args": {
+        "path": "/workspace/old.tmp"
+      },
+      "gate_receipt_id": "rcpt-1",
+      "outcome": "EXECUTED",
+      "prev_hash": "sha256:genesis",
+      "rpc_id": 1,
+      "seq": 1,
+      "tool": "delete_file",
+      "ts": 1000
+    },
+    {
+      "args": {
+        "path": "/workspace/old.tmp"
+      },
+      "gate_receipt_id": "rcpt-1",
+      "outcome": "EXECUTED",
+      "prev_hash": "sha256:0e8abc03c2311c7f46d8c93e01f7c4ab7cf90667485949b902e716608dc1142a",
+      "rpc_id": 2,
+      "seq": 2,
+      "tool": "delete_file",
+      "ts": 1001
+    }
+  ]
+}

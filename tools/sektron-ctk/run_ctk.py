@@ -12,6 +12,8 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import select
 import shlex
 import subprocess
 import sys
@@ -20,6 +22,15 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+
+# Tool version, used as the SARIF driver version. Bump with the release.
+TOOL_VERSION = "0.1.4"
+
+# An adapter verdict is ~200 bytes of JSON. Anything larger is junk or an
+# attempt to exhaust the runner's memory: capture_output=True used to hold
+# the whole stdout (measured: a 200 MB-printing adapter drove the runner
+# to 617.9 MB peak RSS). The reader below kills the adapter past this cap.
+MAX_ADAPTER_STDOUT_BYTES = 1_048_576
 
 
 def file_sha256(path: Path) -> str:
@@ -48,20 +59,73 @@ def wilson_95_ci(k: int, n: int) -> tuple[float, float]:
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
+def _run_adapter_capped(argv: list[str], timeout: float) -> tuple[int, str, bool]:
+    """Runs the adapter, reading stdout incrementally with a byte cap.
+
+    Returns (returncode, stdout_text, exceeded). If the adapter prints more
+    than MAX_ADAPTER_STDOUT_BYTES it is killed and exceeded=True; the caller
+    scores that as INVALID_OUTPUT. stderr goes to /dev/null (it was also
+    captured unboundedly before). Raises subprocess.TimeoutExpired on timeout.
+    """
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    out = bytearray()
+    deadline = time.time() + timeout
+    exceeded = False
+    try:
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                proc.kill()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            r, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.5))
+            if r:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                out += chunk
+                if len(out) > MAX_ADAPTER_STDOUT_BYTES:
+                    exceeded = True
+                    proc.kill()
+                    break
+            elif proc.poll() is not None:
+                break
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    return proc.returncode, bytes(out).decode("utf-8", "replace"), exceeded
+
+
 def invoke_adapter(cmd_template: str, bundle_path: Path, timeout: float = 15.0) -> tuple[str, list[str], int]:
     argv = [arg.replace("{bundle}", str(bundle_path)) for arg in shlex.split(cmd_template)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     try:
-        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        returncode, stdout, exceeded = _run_adapter_capped(argv, timeout)
+    except subprocess.TimeoutExpired:
+        # A hanging adapter is scored as a failure for this vector, not a
+        # crash of the whole run: the caller counts unknown verdicts as
+        # false negatives / false positives (see main()).
+        return ("TIMEOUT", [f"adapter timed out after {timeout}s"], -1)
+    if exceeded:
+        return (
+            "INVALID_OUTPUT",
+            [f"adapter stdout exceeded {MAX_ADAPTER_STDOUT_BYTES} bytes"],
+            returncode,
+        )
+    try:
+        payload = json.loads(stdout.strip().splitlines()[-1])
         verdict = payload.get("verdict")
         errors = payload.get("errors") or []
     except Exception:
-        return ("INVALID_OUTPUT", [f"unparseable stdout (rc={proc.returncode})"], proc.returncode)
-    if verdict == "PASS" and proc.returncode != 0:
-        return ("PROTOCOL_ERROR", ["PASS verdict with non-zero exit code"], proc.returncode)
-    if verdict == "REJECT" and proc.returncode == 0:
-        return ("PROTOCOL_ERROR", ["REJECT verdict with zero exit code"], proc.returncode)
-    return (str(verdict), [str(e) for e in errors], proc.returncode)
+        return ("INVALID_OUTPUT", [f"unparseable stdout (rc={returncode})"], returncode)
+    if verdict == "PASS" and returncode != 0:
+        return ("PROTOCOL_ERROR", ["PASS verdict with non-zero exit code"], returncode)
+    if verdict == "REJECT" and returncode == 0:
+        return ("PROTOCOL_ERROR", ["REJECT verdict with zero exit code"], returncode)
+    return (str(verdict), [str(e) for e in errors], returncode)
 
 
 def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
@@ -80,6 +144,16 @@ def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
                     },
                 }
             )
+    # One rule per corpus vector, so strict SARIF consumers can resolve
+    # every ruleId in results (the `rules` array was missing before).
+    rules = [
+        {
+            "id": row["id"],
+            "name": row["failure_mode"],
+            "shortDescription": {"text": f"{row['family']} / {row['failure_mode']}"},
+        }
+        for row in report["vectors"]
+    ]
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -88,7 +162,8 @@ def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
                 "tool": {
                     "driver": {
                         "name": "sektron-ctk",
-                        "version": report["corpus_version"],
+                        "version": TOOL_VERSION,
+                        "rules": rules,
                     }
                 },
                 "results": results,
@@ -137,13 +212,62 @@ def main() -> None:
     ap.add_argument("--partner-cmd", required=True, help='Adapter command containing "{bundle}"')
     ap.add_argument("--vectors-dir", default=str(HERE / "vectors"))
     ap.add_argument("--client", default="Reference Evaluation")
+    ap.add_argument("--timeout", type=float, default=15.0, help="Per-vector adapter timeout in seconds")
     ap.add_argument("--out-md", default=None)
     ap.add_argument("--out-sarif", default=None)
     args = ap.parse_args()
 
     vdir = Path(args.vectors_dir)
-    manifest = json.loads((vdir / "expected_verdicts.json").read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads((vdir / "expected_verdicts.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        sys.exit(
+            f"[sektron-ctk] FATAL: vectors dir not found or missing "
+            f"expected_verdicts.json: {vdir}"
+        )
+    except json.JSONDecodeError as exc:
+        sys.exit(f"[sektron-ctk] FATAL: expected_verdicts.json is not valid JSON: {exc}")
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("vectors"), list):
+        sys.exit(
+            "[sektron-ctk] FATAL: expected_verdicts.json must be an object "
+            "with a 'vectors' list"
+        )
     vectors = manifest["vectors"]
+    if not vectors:
+        # An empty corpus used to score CONFORMANT 0/0 (vacuous
+        # qualification). A qualification with nothing to qualify is a
+        # configuration error, not a pass.
+        sys.exit("[sektron-ctk] FATAL: corpus is empty (no vectors to qualify against)")
+    for entry in vectors:
+        if not isinstance(entry, dict):
+            sys.exit(f"[sektron-ctk] FATAL: vector entry is not an object: {entry!r}")
+        for field in ("id", "file", "family", "failure_mode", "expected", "sha256"):
+            if field not in entry:
+                sys.exit(
+                    f"[sektron-ctk] FATAL: vector entry missing field {field!r}: {entry!r}"
+                )
+    known_ids = {entry.get("id") for entry in vectors}
+    for entry in vectors:
+        if entry.get("expected") not in ("PASS", "REJECT"):
+            sys.exit(
+                f"[sektron-ctk] FATAL: vector {entry.get('id')!r} has invalid "
+                f"expected verdict: {entry.get('expected')!r} (must be PASS or REJECT)"
+            )
+    if not any(entry.get("expected") == "REJECT" for entry in vectors):
+        # A corpus with no REJECT vector has zero negative-control power
+        # and used to score CONFORMANT anyway. Require at least one.
+        sys.exit(
+            "[sektron-ctk] FATAL: corpus has no REJECT vector (no negative control)"
+        )
+    for pair in manifest.get("repeatability_twins") or []:
+        if not isinstance(pair, list) or len(pair) != 2:
+            sys.exit(f"[sektron-ctk] FATAL: malformed repeatability twin pair: {pair!r}")
+        a, b = pair
+        if a not in known_ids or b not in known_ids:
+            sys.exit(
+                f"[sektron-ctk] FATAL: repeatability twin references unknown "
+                f"vector id: {a!r} / {b!r}"
+            )
 
     rows = []
     tp = tn = fp = fn = 0
@@ -151,13 +275,15 @@ def main() -> None:
 
     for entry in vectors:
         bpath = vdir / entry["file"]
+        if not bpath.is_file():
+            sys.exit(f"[sektron-ctk] FATAL: vector file not found: {entry['file']}")
         actual_sha = file_sha256(bpath)
         if actual_sha != entry["sha256"]:
             sys.exit(
                 f"[sektron-ctk] FATAL: frozen vector digest mismatch for {entry['id']} "
                 f"(expected {entry['sha256']}, got {actual_sha})"
             )
-        got, errs, _rc = invoke_adapter(args.partner_cmd, bpath)
+        got, errs, _rc = invoke_adapter(args.partner_cmd, bpath, timeout=args.timeout)
         exp = entry["expected"]
         by_id[entry["id"]] = got
 

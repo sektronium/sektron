@@ -34,13 +34,21 @@ PYTHONPATH="$PWD/packages/sektron-gate/src" python3 -m unittest discover -s pack
 echo "[2/6] MCP adversarial harness self-tests (sektron-mcp)..."
 python3 -m unittest discover -s tools/sektron-mcp/tests -v
 
-echo "[3/6] CTK qualification runner (10/10 smoke corpus + negative control)..."
+echo "[3/6] CTK qualification runner (19/19 smoke corpus + negative control)..."
+PYTHONPATH="$PWD/tools/sektron-ctk" python3 -m unittest discover -s tools/sektron-ctk/tests -v
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/reference_adapter.py {bundle}"
-if python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/bad_adapter_example.py {bundle}" >/dev/null 2>&1; then
-  echo "[3/6] FAIL-CLOSED: negative-control bad_adapter_example.py unexpectedly PASSED!" >&2
+echo "[3/6] Negative control: bad_adapter_example.py must PASS dangerous vectors (DANGEROUS_UNDETECTED_FAILURE)..."
+bad_md="$(mktemp)"
+bad_out="$(python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/bad_adapter_example.py {bundle}" --out-md "$bad_md" 2>&1 || true)"
+echo "$bad_out"
+if echo "$bad_out" | grep -q "NON-CONFORMANT" && grep -q "DANGEROUS_UNDETECTED_FAILURE" "$bad_md"; then
+  echo "[OK] Negative control confirmed: bad_adapter_example.py PASSED dangerous vectors and was REJECTED."
+  rm -f "$bad_md"
+else
+  echo "[3/6] FAIL-CLOSED: negative control did not fail as a weak verifier (expected NON-CONFORMANT with DANGEROUS_UNDETECTED_FAILURE in the report)." >&2
+  rm -f "$bad_md"
   exit 1
 fi
-echo "[OK] Negative control confirmed: bad_adapter_example.py was REJECTED."
 
 echo "[4/6] Requirement-to-test traceability gate..."
 python3 scripts/verify_traceability.py

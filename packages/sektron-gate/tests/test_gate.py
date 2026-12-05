@@ -1,5 +1,6 @@
 import hmac
 import random
+import time
 import unittest
 
 from sektron_gate import (
@@ -154,6 +155,147 @@ class TestSektronGate(unittest.TestCase):
             canonical_json({"x": float("nan")})
         with self.assertRaises(CanonicalizationError):
             canonical_json({"x": float("inf")})
+
+    def test_regex_invalid_and_nested_quantifier_patterns_rejected_at_construction(self):
+        # Invalid regex: fail fast at construction, never at decision time.
+        with self.assertRaises(ValueError):
+            ArgConstraint(regex_patterns=(r"([unclosed",))
+        # Nested quantifiers (catastrophic backtracking): rejected at load.
+        # ^(a+)+$ took 56.3 s against 30 chars before the fix (measured
+        # 2026-12-04); a thread timeout cannot bound it because stdlib `re`
+        # holds the GIL during matching, so the pattern itself is refused.
+        for bad in (r"^(a+)+$", r"(\w+)+", "([a-z]+){2,}", "(a+){2}"):
+            with self.assertRaises(ValueError, msg=bad):
+                ArgConstraint(regex_patterns=(bad,))
+        # Safe shapes still construct and evaluate normally.
+        ok = ArgConstraint(regex_patterns=(r"^/workspace/[a-z0-9_.-]+$",))
+        self.assertIsNone(ok.validate("/workspace/a.txt"))
+        self.assertIsNotNone(ok.validate("/etc/passwd"))
+        self.assertIsNone(ArgConstraint(regex_patterns=(r"(a|b)+",)).validate("abab"))
+        self.assertIsNone(ArgConstraint(regex_patterns=(r"(a+)?",)).validate("aaa"))
+
+    def test_verify_tools_list_malformed_entries_deny_without_raising(self):
+        cases = [
+            ([{"name": "a"}], [{"description": "x"}]),  # live missing name
+            ([{"description": "x"}], [{"name": "a"}]),  # pinned missing name
+            ([{"name": "a"}], ["not-a-dict"]),  # non-dict entry
+            ([{"name": "a"}, {"name": "a"}], [{"name": "a"}]),  # duplicate pinned
+            ([{"name": "a"}], [{"name": "a"}, {"name": "a"}]),  # duplicate live
+        ]
+        for pinned, live in cases:
+            r = verify_tools_list(pinned, live)
+            self.assertFalse(r.ok, f"expected deny for {pinned} vs {live}")
+            self.assertEqual(r.reason_code, ReasonCode.TOOL_SHADOWING_DETECTED)
+            self.assertTrue(r.errors)
+        # Valid lists are unaffected.
+        r = verify_tools_list([{"name": "a"}], [{"name": "a"}])
+        self.assertTrue(r.ok)
+        self.assertEqual(r.errors, ())
+
+    def test_policy_from_json_rejects_bad_types_at_load(self):
+        bad_docs = [
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"min_value":"5"}}}}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"min_value":true}}}}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"max_value":NaN}}}}',
+            '{"allowlist":["a"],"max_payload_bytes":"abc"}',
+            '{"allowlist":["a"],"max_payload_bytes":1.5}',
+            '{"allowlist":["a"],"max_payload_bytes":-5}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"allowed_values":"nope"}}}}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"required":"yes"}}}}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"regex_patterns":["([unclosed"]}}}}',
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"regex_patterns":["(a+)+"]}}}}',
+        ]
+        for raw in bad_docs:
+            with self.assertRaises(ValueError, msg=raw):
+                Policy.from_json(raw)
+        # A valid policy still loads and round-trips.
+        p = Policy.from_json(
+            '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"min_value":1,"max_value":10}}}}'
+        )
+        self.assertEqual(p.digest(), Policy.from_json(p.to_canonical_json()).digest())
+
+    def test_lone_surrogate_arguments_deny_without_raising(self):
+        # A lone surrogate cannot be encoded as UTF-8: before the fix,
+        # evaluate() raised UnicodeEncodeError instead of denying.
+        # (A real emoji is a single code point and must still be allowed.)
+        policy = Policy(allowlist=frozenset({"read_file"}))
+        engine = GateEngine(policy)
+        for bad_args in (
+            {"path": "/tmp/\ud800x"},
+            {"meta": {"k": "\ud800"}},
+            {"\ud800": "x"},
+            {"a": {"k\ud800": 1}},
+        ):
+            d = engine.evaluate("read_file", bad_args)
+            self.assertFalse(d.allowed, f"expected deny for {bad_args!r}")
+            self.assertEqual(d.reason_code, ReasonCode.INVALID_ARGUMENTS)
+        d_ok = engine.evaluate("read_file", {"path": "/tmp/\U0001f600.txt"})
+        self.assertTrue(d_ok.allowed)
+
+    def test_numeric_bounds_are_inclusive(self):
+        # Boundary values are inclusive: before this test, a mutant changing
+        # `<` to `<=` (or `>` to `>=`) in ArgConstraint.validate passed the
+        # whole suite (W7-3). The boundary is now pinned.
+        policy = Policy(
+            allowlist=frozenset({"read_file"}),
+            arg_constraints={
+                "read_file": {"n": ArgConstraint(min_value=1, max_value=10, required=True)}
+            },
+        )
+        engine = GateEngine(policy)
+        for v in (1, 10):
+            d = engine.evaluate("read_file", {"n": v})
+            self.assertTrue(d.allowed, f"value {v} is inside [1, 10] and must be allowed")
+        for v in (0, 11):
+            d = engine.evaluate("read_file", {"n": v})
+            self.assertFalse(d.allowed, f"value {v} is outside [1, 10] and must be denied")
+
+    def test_random_evaluate_never_raises_fixed_seed(self):
+        # Regression for W1 (lone surrogates in values AND keys): 500 random
+        # hostile structures must always produce a decision, never raise.
+        # Fixed seed so the test is deterministic; the fuzzer itself lives
+        # outside the repo (wave 7 probe) and runs with fresh seeds on demand.
+        import random
+
+        rng = random.Random(20261204)
+        policy = Policy(allowlist=frozenset({"read_file", "t"}))
+        engine = GateEngine(policy)
+        pool = ["a", "Z", "0", "/", "\x00", "\n", "é", "\U0001f600", "\ud800", "\udfff",
+                "\u202e", "\u200b", "a" * 200, "%s", "{x}", "\\", "'", '"', "\x7f"]
+
+        def rand_str():
+            return "".join(rng.choice(pool) for _ in range(rng.randint(0, 4)))
+
+        def rand_val(depth=0):
+            if depth > 3:
+                return rng.choice([1, "x", None, True])
+            r = rng.random()
+            if r < 0.4:
+                return rand_str()
+            if r < 0.55:
+                return rng.choice([0, 1, -1, 10**30, 1.5, -0.0, 1e308])
+            if r < 0.65:
+                return rng.choice([True, False, None])
+            if r < 0.85:
+                return [rand_val(depth + 1) for _ in range(rng.randint(0, 3))]
+            return {rand_str() or "k": rand_val(depth + 1) for _ in range(rng.randint(0, 3))}
+
+        for _ in range(500):
+            tool = rng.choice(["read_file", "t", "", "x" * 50, "read_file\x00"])
+            args = rand_val()
+            if not isinstance(args, dict):
+                args = {"v": args}
+            d = engine.evaluate(tool, args)
+            self.assertIsInstance(d.allowed, bool)
+
+    def test_policy_from_json_rejects_duplicate_keys(self):
+        raw = '{"allowlist":["a"],"allowlist":["b"],"arg_constraints":{}}'
+        with self.assertRaises(ValueError):
+            Policy.from_json(raw)
+        # Nested duplicates are rejected too.
+        raw_nested = '{"allowlist":["a"],"arg_constraints":{"a":{"x":{"min_value":1,"min_value":2}}}}'
+        with self.assertRaises(ValueError):
+            Policy.from_json(raw_nested)
 
     def test_verify_tools_list_detects_rug_pull(self):
         pinned = [{"name": "read_file", "description": "Read text file"}]

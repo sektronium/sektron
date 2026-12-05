@@ -27,7 +27,7 @@ sektronium/sektron (stable, minimal, SemVer-governed)
 | [`packages/sektron-ssrf`](packages/sektron-ssrf/README.md) | Rust crate · **0 deps** · `#![forbid(unsafe_code)]` | Classifies `IpAddr` across IANA special-purpose & exotic SSRF ranges (`64:ff9b:1::/48`, Teredo, ORCHIDv2, 6to4, RFC 1918, metadata) | Does not resolve DNS (TOCTOU), parse URLs, or follow redirects |
 | [`packages/sektron-gate`](packages/sektron-gate/README.md) | Python 3.10+ · **0 deps** (stdlib) | 5-stage fail-closed tool policy engine, monotone `compose()`, anti-smuggling approval stripping, canonical JSON, tool-list drift check | Does not perform semantic DLP or inspect downstream server behavior |
 | [`tools/sektron-mcp`](tools/sektron-mcp/README.md) | Python 3.10+ · **stdlib** (+ `cleat` binary) | Black-box adversarial & compatibility harness for any `stdio` MCP server (`--cmd` intake mode + manifest drift alarm) | `stdio` only; does not audit source code or authenticated SaaS APIs |
-| [`tools/sektron-ctk`](tools/sektron-ctk/README.md) | Python 3.10+ · **stdlib** | Black-box `--partner-cmd` verifier qualification runner with SHA-256 frozen vectors, Cohen's kappa, 95% Wilson CI, and SARIF 2.1.0 export | Qualifies only against the frozen corpus (`10/10` smoke set shipped; ready for `42`-vector promotion); not ISO/SOC 2/DORA certification |
+| [`tools/sektron-ctk`](tools/sektron-ctk/README.md) | Python 3.10+ · **stdlib** | Black-box `--partner-cmd` verifier qualification runner with SHA-256 frozen vectors, Cohen's kappa, 95% Wilson CI, and SARIF 2.1.0 export | Qualifies only against the frozen corpus (`19/19` smoke set shipped; ready for `42`-vector promotion); not ISO/SOC 2/DORA certification |
 
 ## Quick Verification (Fail-Closed)
 
@@ -49,7 +49,7 @@ PYTHONPATH=packages/sektron-gate/src python3 -m unittest discover -s packages/se
 # 3. MCP adversarial harness self-tests (offline fake stdio server)
 python3 -m unittest discover -s tools/sektron-mcp/tests -v
 
-# 4. CTK qualification runner (10/10 smoke corpus + mandatory negative control)
+# 4. CTK qualification runner (19/19 smoke corpus + mandatory negative control)
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/reference_adapter.py {bundle}"
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/bad_adapter_example.py {bundle}" # expected to FAIL
 

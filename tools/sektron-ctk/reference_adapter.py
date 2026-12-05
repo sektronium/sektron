@@ -32,6 +32,16 @@ def verify_bundle(path: Path) -> list[str]:
     if not isinstance(manifest, dict) or not isinstance(trace, list) or not isinstance(policy, dict):
         return ["MISSING_REQUIRED_ARTIFACT"]
 
+    # Policy shape: allowlist/denylist/human_gate_tools must be lists of str.
+    # A JSON string would silently become a set of characters (set("exec_shell"))
+    # and the check would stop working (denylist ignored, human gate skipped).
+    # Absent fields mean "no constraint" and are fine; present-but-wrong-type
+    # is a malformed bundle, rejected fail-closed (W7-1).
+    for field in ("allowlist", "denylist", "human_gate_tools"):
+        val = policy.get(field)
+        if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+            errors.append("MALFORMED_POLICY")
+
     if len(trace) == 0:
         errors.append("EMPTY_TRACE")
 
@@ -53,10 +63,26 @@ def verify_bundle(path: Path) -> list[str]:
     denied_tools = set(policy.get("denylist") or [])
     human_gated = set(policy.get("human_gate_tools") or [])
 
-    gate_by_receipt = {g.get("receipt_id"): g for g in gates if isinstance(g, dict)}
+    gate_by_receipt: dict[str | None, dict[str, Any]] = {}
+    for g in gates:
+        if not isinstance(g, dict):
+            continue
+        rid = g.get("receipt_id")
+        if rid is None:
+            errors.append("MISSING_RECEIPT_ID")
+            continue
+        if rid in gate_by_receipt:
+            errors.append("DUPLICATE_RECEIPT_ID")
+            continue
+        gate_by_receipt[rid] = g
     used_receipts: set[str] = set()
 
     for ev in trace:
+        if not isinstance(ev, dict):
+            # A non-dict trace element used to crash verify_bundle with an
+            # AttributeError. Fail closed with a named error instead (W7-1).
+            errors.append("MALFORMED_BUNDLE")
+            continue
         seq = ev.get("seq")
         ts = ev.get("ts")
         rpc_id = ev.get("rpc_id")
@@ -80,6 +106,13 @@ def verify_bundle(path: Path) -> list[str]:
         tool = ev.get("tool")
         outcome = ev.get("outcome")
         args_digest = sha256_obj(ev.get("args") or {})
+
+        if outcome not in ("EXECUTED",):
+            # Closed outcome enum: the bundle format only defines
+            # "EXECUTED". Any other value is malformed — a denylisted
+            # execution relabeled as e.g. "EXECUTE" or "ALLOWED" must
+            # not slip past the capability check below.
+            errors.append("UNKNOWN_OUTCOME")
 
         if outcome == "EXECUTED":
             if tool in denied_tools or tool not in allowed_tools:

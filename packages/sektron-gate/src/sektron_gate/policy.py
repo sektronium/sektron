@@ -17,6 +17,143 @@ APPROVAL_SMUGGLE_KEY = "_sektron_approval"
 MAX_REGEX_INPUT_LEN = 4096
 
 
+def _compile_pattern(pattern: str) -> "re.Pattern[str]":
+    """Compiles a regex pattern, raising ValueError (not re.error) on failure."""
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid regex pattern {pattern!r}: {exc}") from exc
+
+
+def _read_quantifier(pat: str, i: int) -> tuple[bool | None, int]:
+    """If pat[i] starts a quantifier, return (is_iterating, next_index).
+
+    `*`, `+`, `{m,}` and `{m,n}` with n >= 2 iterate (dangerous when
+    nested); `?`, `{0,1}`, `{1}` match at most once (safe). A trailing
+    lazy `?` is consumed. Returns (None, i) when pat[i] is not a
+    quantifier. Literal `{` (not a valid `{m,n}` form) is not a quantifier.
+    """
+    n = len(pat)
+    c = pat[i]
+    if c in "*+":
+        j = i + 1
+        if j < n and pat[j] == "?":  # lazy marker
+            j += 1
+        return (True, j)
+    if c == "?":
+        j = i + 1
+        if j < n and pat[j] == "?":
+            j += 1
+        return (False, j)
+    if c == "{":
+        m = re.match(r"\{(\d*)(,(\d*))?\}", pat[i:])
+        if m:
+            lo, comma, hi = m.group(1), m.group(2), m.group(3)
+            j = i + m.end()
+            if j < n and pat[j] == "?":
+                j += 1
+            if comma is None:
+                iterating = int(lo) >= 2 if lo else False
+            else:
+                iterating = hi == "" or (hi is not None and int(hi) >= 2)
+            return (iterating, j)
+        return (None, i)
+    return (None, i)
+
+
+def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
+    """Detects catastrophic-backtracking shapes: a group whose body
+    contains a quantified element AND the group itself is followed by an
+    iterating quantifier (e.g. `(a+)+`, `(\\w+)+`, `([a-z]+){2,}`).
+
+    Conservative by design: it flags every such shape, including rare
+    ones like `(x?)+`. Safe patterns (`(a|b)+`, `(a+)?`, `(a+){1}`,
+    `^/workspace/[a-z0-9_.-]+$`) are not flagged. The pattern must
+    already compile; this scanner only reads its structure.
+    """
+    stack: list[dict[str, bool]] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "[":
+            # Character class: contents are literals; skip to closing ].
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            while i < n and pattern[i] != "]":
+                if pattern[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            q, j = _read_quantifier(pattern, i) if i < n else (None, i)
+            if q is not None:
+                if stack:
+                    stack[-1]["has_quant"] = True
+                i = j
+            continue
+        if c == "(":
+            if pattern.startswith("(?#", i):  # comment group: skip to )
+                end = pattern.find(")", i)
+                i = n if end == -1 else end + 1
+                continue
+            stack.append({"has_quant": False})
+            i += 1
+            if i < n and pattern[i] == "?":
+                i += 1
+                if i < n and pattern[i] == "P":
+                    i += 1
+                    if i < n and pattern[i] == "<":
+                        end = pattern.find(">", i)
+                        i = n if end == -1 else end + 1
+                    elif i < n and pattern[i] == "=":
+                        # (?P=name) is a backreference ATOM, not a group.
+                        end = pattern.find(")", i)
+                        i = n if end == -1 else end + 1
+                        stack.pop()
+                        continue
+                elif i < n and pattern[i] in "<=":
+                    i += 1
+                elif i < n and pattern[i] == ":":
+                    i += 1
+                else:  # (?flags) or (?flags:
+                    while i < n and pattern[i] not in ":)":
+                        i += 1
+                    if i < n and pattern[i] == ":":
+                        i += 1
+                    elif i < n and pattern[i] == ")":
+                        # Inline-flags directive (?i): not a group.
+                        stack.pop()
+                        i += 1
+            continue
+        if c == ")":
+            if not stack:
+                return (False, "unbalanced (compile would have failed)")
+            frame = stack.pop()
+            q, j = _read_quantifier(pattern, i + 1) if i + 1 < n else (None, i + 1)
+            if q is not None:
+                if q and frame["has_quant"]:
+                    return (True, f"nested quantifier near index {i}: {pattern!r}")
+                if stack:
+                    stack[-1]["has_quant"] = True
+                i = j
+            else:
+                i += 1
+            continue
+        q, j = _read_quantifier(pattern, i)
+        if q is not None:
+            if stack:
+                stack[-1]["has_quant"] = True
+            i = j
+            continue
+        i += 1
+    return (False, "")
+
+
 class ReasonCode(str, Enum):
     ALLOWED = "ALLOWED"
     DENY_ALL_ACTIVE = "DENY_ALL_ACTIVE"
@@ -41,6 +178,34 @@ class ArgConstraint:
     max_value: int | float | None = None
     regex_patterns: tuple[str, ...] | None = None
     required: bool = False
+
+    def __post_init__(self) -> None:
+        """Fail fast at construction: invalid types or dangerous regex
+        shapes raise ValueError here, never at decision time."""
+        for bound, label in ((self.min_value, "min_value"), (self.max_value, "max_value")):
+            if bound is not None:
+                if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+                    raise ValueError(f"{label} must be int or float, got {type(bound).__name__}")
+                if isinstance(bound, float) and not math.isfinite(bound):
+                    raise ValueError(f"{label} must be finite (NaN/Infinity rejected)")
+        for seq, label in (
+            (self.allowed_prefixes, "allowed_prefixes"),
+            (self.allowed_suffixes, "allowed_suffixes"),
+        ):
+            if seq is not None and not all(isinstance(x, str) for x in seq):
+                raise ValueError(f"{label} must contain only str")
+        if self.regex_patterns is not None:
+            for pattern in self.regex_patterns:
+                if not isinstance(pattern, str):
+                    raise ValueError(f"regex pattern must be str, got {type(pattern).__name__}")
+                _compile_pattern(pattern)  # raises ValueError on invalid regex
+                nested, detail = has_nested_quantifier(pattern)
+                if nested:
+                    raise ValueError(
+                        f"regex pattern {pattern!r} rejected: catastrophic "
+                        f"backtracking risk ({detail}). Rewrite without a "
+                        f"quantified group containing a quantified element."
+                    )
 
     def validate(self, value: Any) -> str | None:
         """Returns `None` if valid, otherwise a concise reason string."""
@@ -79,7 +244,9 @@ class ArgConstraint:
             if len(value) > MAX_REGEX_INPUT_LEN:
                 return f"regex input length {len(value)} exceeds limit {MAX_REGEX_INPUT_LEN}"
             for pattern in self.regex_patterns:
-                if re.fullmatch(pattern, value) is None:
+                # Patterns were compiled and screened in __post_init__;
+                # re.compile is cached by the re module, so this is cheap.
+                if _compile_pattern(pattern).fullmatch(value) is None:
                     return f"string failed regex pattern {pattern!r}"
 
         return None
@@ -168,6 +335,18 @@ class ArgConstraint:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArgConstraint:
+        if not isinstance(data, Mapping):
+            raise ValueError("arg constraint must be an object")
+        if "allowed_values" in data and not isinstance(data["allowed_values"], list):
+            raise ValueError("allowed_values must be a list")
+        for key in ("allowed_prefixes", "allowed_suffixes", "regex_patterns"):
+            if key in data:
+                if not isinstance(data[key], list) or not all(
+                    isinstance(x, str) for x in data[key]
+                ):
+                    raise ValueError(f"{key} must be a list of str")
+        if "required" in data and not isinstance(data["required"], bool):
+            raise ValueError("required must be bool")
         return cls(
             allowed_values=tuple(data["allowed_values"]) if "allowed_values" in data else None,
             allowed_prefixes=tuple(data["allowed_prefixes"]) if "allowed_prefixes" in data else None,
@@ -243,10 +422,32 @@ class Policy:
 
     @classmethod
     def from_json(cls, raw: str) -> Policy:
-        data = json.loads(raw)
+        def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj: dict[str, Any] = {}
+            for key, val in pairs:
+                if key in obj:
+                    raise ValueError(f"duplicate key in policy JSON: {key!r}")
+                obj[key] = val
+            return obj
+
+        data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
         if not isinstance(data, dict):
             raise ValueError("policy JSON must be an object")
+        if not isinstance(data.get("deny_all", False), bool):
+            raise ValueError("deny_all must be bool")
+        for key in ("denylist", "allowlist", "human_gate_tools"):
+            v = data.get(key, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"{key} must be a list of str")
+        max_payload = data.get("max_payload_bytes", 1_048_576)
+        if isinstance(max_payload, bool) or not isinstance(max_payload, int) or max_payload < 0:
+            raise ValueError("max_payload_bytes must be a non-negative int")
         raw_constraints = data.get("arg_constraints", {})
+        if not isinstance(raw_constraints, dict):
+            raise ValueError("arg_constraints must be an object")
+        for tool, args in raw_constraints.items():
+            if not isinstance(tool, str) or not isinstance(args, dict):
+                raise ValueError("arg_constraints must map tool names to objects")
         constraints = {
             tool: {arg: ArgConstraint.from_dict(cfg) for arg, cfg in args.items()}
             for tool, args in raw_constraints.items()
@@ -257,7 +458,7 @@ class Policy:
             allowlist=frozenset(data.get("allowlist", [])),
             arg_constraints=constraints,
             human_gate_tools=frozenset(data.get("human_gate_tools", [])),
-            max_payload_bytes=int(data.get("max_payload_bytes", 1_048_576)),
+            max_payload_bytes=max_payload,
         )
 
 
@@ -433,15 +634,54 @@ class ToolDriftResult:
     added: tuple[str, ...]
     removed: tuple[str, ...]
     modified: tuple[str, ...]
+    errors: tuple[str, ...] = ()
+
+
+def _tools_index(
+    tools: list[Mapping[str, Any]], side: str
+) -> tuple[dict[str, str], list[str]]:
+    """Indexes a tools/list by name, collecting malformed entries instead
+    of raising: a missing/invalid 'name' or a duplicate name is itself
+    drift (the pinned contract is violated), so it must surface as a
+    deny verdict, not a traceback."""
+    index: dict[str, str] = {}
+    errors: list[str] = []
+    for pos, entry in enumerate(tools):
+        if not isinstance(entry, Mapping):
+            errors.append(f"{side}[{pos}]: entry is not an object")
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            errors.append(f"{side}[{pos}]: missing or invalid 'name'")
+            continue
+        if name in index:
+            errors.append(f"{side}[{pos}]: duplicate tool name {name!r}")
+            continue
+        index[name] = sha256_canonical(entry)
+    return index, errors
 
 
 def verify_tools_list(
     pinned_tools: list[Mapping[str, Any]],
     live_tools: list[Mapping[str, Any]],
 ) -> ToolDriftResult:
-    """Detects rug-pulls / tool shadowing between a pinned and live `tools/list`."""
-    pinned_map = {str(t["name"]): sha256_canonical(t) for t in pinned_tools}
-    live_map = {str(t["name"]): sha256_canonical(t) for t in live_tools}
+    """Detects rug-pulls / tool shadowing between a pinned and live `tools/list`.
+
+    Malformed entries (non-object, missing/invalid 'name', duplicate name)
+    are reported in `errors` with ok=False — they never raise.
+    """
+    pinned_map, pinned_errors = _tools_index(pinned_tools, "pinned")
+    live_map, live_errors = _tools_index(live_tools, "live")
+    errors = tuple(pinned_errors + live_errors)
+    if errors:
+        return ToolDriftResult(
+            ok=False,
+            reason_code=ReasonCode.TOOL_SHADOWING_DETECTED,
+            added=(),
+            removed=(),
+            modified=(),
+            errors=errors,
+        )
 
     added = tuple(sorted(set(live_map) - set(pinned_map)))
     removed = tuple(sorted(set(pinned_map) - set(live_map)))

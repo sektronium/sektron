@@ -1,0 +1,1 @@
+{"servers": [{"argv": ["npx", "-y", "@modelcontextprotocol/server-everything@2.4.0"], "name": "everything"}]}

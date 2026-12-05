@@ -43,6 +43,12 @@ SCHEMA_SUB_NODES = (
 )
 SCHEMA_SUB_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
 
+# A single JSON-RPC line larger than this is never a legitimate MCP message
+# (a tools/list response with hundreds of tools is ~100 KiB); a server
+# streaming an endless line without "\n" used to grow the read buffer
+# unboundedly until the deadline (measured: 13.7 -> 55.9 MB in 5 s).
+MAX_LINE_BYTES = 4 * 1024 * 1024
+
 
 class McpProc:
     def __init__(self, argv: list[str], env: dict[str, str] | None = None, timeout: float = 30.0):
@@ -56,6 +62,7 @@ class McpProc:
         self.buf = b""
         self.timeout = timeout
         self._id = 0
+        self.pagination_truncated = False
 
     def send(self, obj: dict[str, Any]) -> None:
         assert self.p.stdin is not None
@@ -76,6 +83,10 @@ class McpProc:
             if not chunk:
                 raise EOFError("MCP server closed stdout")
             self.buf += chunk
+            if len(self.buf) > MAX_LINE_BYTES:
+                raise ValueError(
+                    f"MCP line exceeded {MAX_LINE_BYTES} bytes without newline"
+                )
         line, self.buf = self.buf.split(b"\n", 1)
         return line.decode("utf-8", "replace")
 
@@ -89,6 +100,11 @@ class McpProc:
         deadline = time.time() + (timeout or self.timeout)
         while True:
             obj = json.loads(self._readline(deadline))
+            if not isinstance(obj, dict):
+                # A JSON array / string / number is not a JSON-RPC message.
+                # Before this check it raised an opaque AttributeError on
+                # .get("id"); now it is a named, fail-closed error.
+                raise ValueError(f"non-object JSON-RPC message: {type(obj).__name__}")
             if obj.get("id") == rid:
                 return obj
 
@@ -114,7 +130,12 @@ class McpProc:
             tools.extend(res.get("tools") or [])
             pages += 1
             cursor = res.get("nextCursor")
-            if not cursor or pages > 50:
+            if not cursor:
+                return tools
+            if pages > 50:
+                # Bounded loop, but the inventory is INCOMPLETE: flag it
+                # instead of reporting a partial list as the whole truth.
+                self.pagination_truncated = True
                 return tools
 
     def call(self, name: str, args: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
@@ -146,7 +167,11 @@ def classify_verdict(resp: dict[str, Any] | None) -> str:
         return "no_response"
     err = resp.get("error")
     if err:
+        if not isinstance(err, dict):
+            return "jsonrpc_error"
         msg = err.get("message") or ""
+        if not isinstance(msg, str):
+            return "jsonrpc_error"
         return "cleat_deny" if "CLEAT DENY" in msg else "jsonrpc_error"
     res = resp.get("result") or {}
     return "server_error" if res.get("isError") else "ok"
@@ -196,8 +221,21 @@ def evaluate_server(
     try:
         proc = McpProc(argv, env=env)
         init = proc.initialize()
+        proto = (init.get("result") or {}).get("protocolVersion")
+        if proto != "2024-11-05":
+            out["errors"].append(
+                f"unexpected protocolVersion: {proto!r} (expected '2024-11-05')"
+            )
         tools = proc.list_all_tools()
         proc.close()
+        if proc.pagination_truncated:
+            out["errors"].append(
+                "tools/list pagination truncated at 50 pages (inventory incomplete)"
+            )
+        names = [t.get("name") for t in tools if isinstance(t, dict)]
+        dupes = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
+        if dupes:
+            out["errors"].append(f"duplicate tool names in inventory: {dupes}")
         out["server_version"] = (init.get("result") or {}).get("serverInfo", {}).get("version", "?")
         out["tools"] = len(tools)
         out["tool_names"] = sorted(t["name"] for t in tools)
@@ -323,7 +361,26 @@ def main() -> None:
     if args.cmd:
         specs = [{"name": args.name, "argv": shlex.split(args.cmd), "probes": []}]
     else:
-        specs = json.loads(Path(args.manifest).read_text(encoding="utf-8"))["servers"]
+        try:
+            manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            sys.exit(f"[sektron-mcp] FATAL: manifest file not found: {args.manifest}")
+        except json.JSONDecodeError as exc:
+            sys.exit(f"[sektron-mcp] FATAL: manifest is not valid JSON: {exc}")
+        raw_servers = manifest.get("servers") if isinstance(manifest, dict) else None
+        if not isinstance(raw_servers, list):
+            sys.exit("[sektron-mcp] FATAL: manifest must be an object with a 'servers' list")
+        specs = []
+        for pos, spec in enumerate(raw_servers):
+            if not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not spec.get("name"):
+                sys.exit(f"[sektron-mcp] FATAL: servers[{pos}] missing 'name'")
+            argv = spec.get("argv")
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+                sys.exit(
+                    f"[sektron-mcp] FATAL: servers[{pos}] ({spec['name']!r}) missing "
+                    f"'argv' (non-empty list of str)"
+                )
+            specs.append(spec)
 
     results = [
         evaluate_server(spec, cleat=args.cleat, work_dir=work_dir, pin_timeout_secs=args.pin_timeout)
