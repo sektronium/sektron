@@ -109,7 +109,7 @@ class TestRunCtk(unittest.TestCase):
         # driver.version must be the tool version, not the corpus version,
         # and every ruleId in results must have a rule (W8-5).
         report = {
-            "corpus_version": "sektron-ctk-v0.1.1-smoke",
+            "corpus_version": "sektron-ctk-v0.1.2-smoke",
             "vectors": [
                 {
                     "id": "CTK-001",

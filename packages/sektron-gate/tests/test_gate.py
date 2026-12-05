@@ -350,5 +350,37 @@ class TestSektronGate(unittest.TestCase):
         self.assertEqual(dec_bool.reason_code, ReasonCode.HUMAN_GATE_INVALID)
 
 
+    def test_w9_c1_alphabet_aware_redos_screen(self):
+        # Disjoint adjacent quantifiers and delimiter-guarded repeated groups must PASS (W9-C1).
+        for safe, sample in (
+            (r"^a+b+$", "aaabbb"),
+            (r"^[a-z]+[0-9]+$", "abc123"),
+            (r"^\s+\S+$", "   token"),
+            (r"^\d+\s+\d+$", "12 34"),
+            (r"^[^/]+/+$", "dir///"),
+            (r"^([a-z]|[0-9])+$", "a1b2"),
+            (r"^[a-z0-9]+(?:\.[a-z0-9]+)*$", "api.example.com"),
+            (r"^/workspace(?:/[a-z0-9_.-]+)+$", "/workspace/a/b.txt"),
+            (r"^\d+(?:,\d+)*$", "1,2,3"),
+        ):
+            self.assertIsNone(ArgConstraint(regex_patterns=(safe,)).validate(sample), msg=safe)
+
+        # Overlapping adjacent loops (including across nullable bridges and (?i)) must REJECT.
+        for bad in (
+            r"^\d+\w+$",
+            r"^\w+\d+$",
+            r"^[a-z]+[a-f]+$",
+            r"^a+b*a+$",
+            r"^a+b?a+$",
+            r"(?i)^a+A+$",
+            r"^([a-z]|[a-f])+$",
+            r"^(?:/[a-z/]+)+$",
+            r"^(?:/?[a-z]+)+$",
+            r"^\d+(?:,\d+)*\d+$",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                ArgConstraint(regex_patterns=(bad,))
+
+
 if __name__ == "__main__":
     unittest.main()

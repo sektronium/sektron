@@ -25,37 +25,179 @@ def _compile_pattern(pattern: str) -> "re.Pattern[str]":
         raise ValueError(f"invalid regex pattern {pattern!r}: {exc}") from exc
 
 
-def _read_quantifier(pat: str, i: int) -> tuple[bool | None, int]:
-    """If pat[i] starts a quantifier, return (is_iterating, next_index).
+_ASCII_ALL = frozenset(range(128))
+_ASCII_DIGITS = frozenset(range(ord("0"), ord("9") + 1))
+_ASCII_WORD = frozenset(
+    list(range(ord("0"), ord("9") + 1))
+    + list(range(ord("A"), ord("Z") + 1))
+    + list(range(ord("a"), ord("z") + 1))
+    + [ord("_")]
+)
+_ASCII_SPACE = frozenset(ord(c) for c in " \t\n\r\f\v")
+_NON_ASCII_ALL = frozenset({"space", "digit", "word_other", "other"})
 
-    `*`, `+`, `{m,}` and `{m,n}` with n >= 2 iterate (dangerous when
-    nested or adjacent without a separator); `?`, `{0,1}`, `{1}` match at
-    most once (safe). Trailing lazy `?` or possessive `+` is consumed.
-    """
+
+@dataclass(frozen=True)
+class _CharSet:
+    ascii_chars: frozenset[int]
+    non_ascii: frozenset[str] = frozenset()
+
+    @staticmethod
+    def empty() -> "_CharSet":
+        return _CharSet(frozenset(), frozenset())
+
+    @staticmethod
+    def any_char(dotall: bool = True) -> "_CharSet":
+        chars = _ASCII_ALL if dotall else (_ASCII_ALL - frozenset({ord("\n")}))
+        return _CharSet(chars, _NON_ASCII_ALL)
+
+    @staticmethod
+    def from_char(ch: str, ignorecase: bool = False) -> "_CharSet":
+        o = ord(ch)
+        if o < 128:
+            if ignorecase and ch.isalpha():
+                return _CharSet(frozenset({ord(ch.lower()), ord(ch.upper())}), frozenset())
+            return _CharSet(frozenset({o}), frozenset())
+        return _CharSet(frozenset(), _NON_ASCII_ALL)
+
+    @staticmethod
+    def from_escape(code: str, ignorecase: bool = False) -> "_CharSet":
+        if code == "d":
+            return _CharSet(_ASCII_DIGITS, frozenset({"digit"}))
+        if code == "D":
+            return _CharSet(_ASCII_ALL - _ASCII_DIGITS, _NON_ASCII_ALL - frozenset({"digit"}))
+        if code == "w":
+            return _CharSet(_ASCII_WORD, frozenset({"digit", "word_other"}))
+        if code == "W":
+            return _CharSet(_ASCII_ALL - _ASCII_WORD, _NON_ASCII_ALL - frozenset({"digit", "word_other"}))
+        if code == "s":
+            return _CharSet(_ASCII_SPACE, frozenset({"space"}))
+        if code == "S":
+            return _CharSet(_ASCII_ALL - _ASCII_SPACE, _NON_ASCII_ALL - frozenset({"space"}))
+        simple = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v", "a": "\a"}
+        if code in simple:
+            return _CharSet.from_char(simple[code], ignorecase)
+        if code in "xXuUN":
+            return _CharSet.any_char(True)
+        return _CharSet.from_char(code, ignorecase)
+
+    def is_empty(self) -> bool:
+        return not self.ascii_chars and not self.non_ascii
+
+    def union(self, other: "_CharSet") -> "_CharSet":
+        return _CharSet(self.ascii_chars | other.ascii_chars, self.non_ascii | other.non_ascii)
+
+    def overlaps(self, other: "_CharSet") -> bool:
+        return bool((self.ascii_chars & other.ascii_chars) or (self.non_ascii & other.non_ascii))
+
+
+def _parse_char_class(pat: str, start: int, ignorecase: bool) -> tuple[_CharSet, int]:
+    n = len(pat)
+    i = start + 1
+    negated = False
+    if i < n and pat[i] == "^":
+        negated = True
+        i += 1
+    chars: set[int] = set()
+    non_ascii: set[str] = set()
+    first = True
+    prev_char: int | None = None
+
+    while i < n and (pat[i] != "]" or first):
+        first = False
+        c = pat[i]
+        if c == "-" and prev_char is not None and i + 1 < n and pat[i + 1] != "]":
+            i += 1
+            if pat[i] == "\\" and i + 1 < n:
+                cs = _CharSet.from_escape(pat[i + 1], ignorecase=False)
+                i += 2
+                if len(cs.ascii_chars) == 1 and not cs.non_ascii:
+                    end_ord = next(iter(cs.ascii_chars))
+                    lo, hi = min(prev_char, end_ord), max(prev_char, end_ord)
+                    chars.update(range(lo, hi + 1))
+                else:
+                    chars.update(cs.ascii_chars)
+                    non_ascii.update(cs.non_ascii)
+                prev_char = None
+                continue
+            end_ord = ord(pat[i])
+            i += 1
+            if end_ord < 128:
+                lo, hi = min(prev_char, end_ord), max(prev_char, end_ord)
+                chars.update(range(lo, hi + 1))
+            else:
+                non_ascii.update(_NON_ASCII_ALL)
+            prev_char = None
+            continue
+
+        if c == "\\" and i + 1 < n:
+            cs = _CharSet.from_escape(pat[i + 1], ignorecase=False)
+            i += 2
+            chars.update(cs.ascii_chars)
+            non_ascii.update(cs.non_ascii)
+            prev_char = next(iter(cs.ascii_chars)) if (len(cs.ascii_chars) == 1 and not cs.non_ascii) else None
+            continue
+
+        o = ord(c)
+        if o < 128:
+            chars.add(o)
+            prev_char = o
+        else:
+            non_ascii.update(_NON_ASCII_ALL)
+            prev_char = None
+        i += 1
+
+    if i < n and pat[i] == "]":
+        i += 1
+
+    if ignorecase:
+        extra = set()
+        for o in chars:
+            ch = chr(o)
+            if ch.isalpha():
+                extra.add(ord(ch.lower()))
+                extra.add(ord(ch.upper()))
+        chars.update(extra)
+
+    if negated:
+        return _CharSet(_ASCII_ALL - frozenset(chars), _NON_ASCII_ALL - frozenset(non_ascii)), i
+    return _CharSet(frozenset(chars), frozenset(non_ascii)), i
+
+
+def _read_quantifier(pat: str, i: int) -> tuple[tuple[bool, bool] | None, int]:
+    """Return ((is_iterating, is_nullable), next_index) or (None, i)."""
     n = len(pat)
     c = pat[i]
-    if c in "*+":
+    if c == "*":
         j = i + 1
         if j < n and pat[j] in "?+":
             j += 1
-        return (True, j)
+        return ((True, True), j)
+    if c == "+":
+        j = i + 1
+        if j < n and pat[j] in "?+":
+            j += 1
+        return ((True, False), j)
     if c == "?":
         j = i + 1
         if j < n and pat[j] in "?+":
             j += 1
-        return (False, j)
+        return ((False, True), j)
     if c == "{":
         m = re.match(r"\{(\d*)(,(\d*))?\}", pat[i:])
         if m:
-            lo, comma, hi = m.group(1), m.group(2), m.group(3)
+            lo_s, comma, hi_s = m.group(1), m.group(2), m.group(3)
             j = i + m.end()
             if j < n and pat[j] in "?+":
                 j += 1
+            lo = int(lo_s) if lo_s else 0
             if comma is None:
-                iterating = int(lo) >= 2 if lo else False
+                iterating = lo >= 2
+                nullable = lo == 0
             else:
-                iterating = hi == "" or (hi is not None and int(hi) >= 2)
-            return (iterating, j)
+                iterating = (hi_s == "") or (hi_s is not None and int(hi_s) >= 2)
+                nullable = lo == 0
+            return ((iterating, nullable), j)
         return (None, i)
     return (None, i)
 
@@ -114,42 +256,126 @@ def _is_plain_literal(branch: str) -> bool:
     return bool(branch) and not any(ch in branch for ch in r"\^$.*+?()[]{}|")
 
 
-def _has_overlapping_alternation(body: str) -> bool:
+def _branch_first_charset(branch: str, ignorecase: bool, dotall: bool) -> _CharSet | None:
+    if not branch:
+        return None
+    c = branch[0]
+    if c in "^$(":
+        return None
+    if c == ".":
+        return _CharSet.any_char(dotall)
+    if c == "[":
+        cs, next_i = _parse_char_class(branch, 0, ignorecase)
+        if next_i < len(branch):
+            q, _ = _read_quantifier(branch, next_i)
+            if q is not None and q[1]:
+                return None
+        return cs
+    if c == "\\":
+        if len(branch) < 2 or branch[1] in "bBAZ123456789":
+            return None
+        cs = _CharSet.from_escape(branch[1], ignorecase)
+        if len(branch) > 2:
+            q, _ = _read_quantifier(branch, 2)
+            if q is not None and q[1]:
+                return None
+        return cs
+    cs = _CharSet.from_char(c, ignorecase)
+    if len(branch) > 1:
+        q, _ = _read_quantifier(branch, 1)
+        if q is not None and q[1]:
+            return None
+    return cs
+
+
+def _has_overlapping_alternation(body: str, ignorecase: bool, dotall: bool) -> bool:
     alts = _split_top_level_alts(body)
     if len(alts) < 2:
         return False
     if all(_is_plain_literal(a) for a in alts):
-        for idx, a in enumerate(alts):
-            for jdx, b in enumerate(alts):
+        norm = [a.lower() for a in alts] if ignorecase else alts
+        for idx, a in enumerate(norm):
+            for jdx, b in enumerate(norm):
                 if idx != jdx and (a == b or b.startswith(a)):
                     return True
         return False
-    seen: set[str] = set()
+    firsts: list[_CharSet] = []
     for alt in alts:
-        if not alt or alt[0] in ("^", "$", "(", "[", ".", "\\"):
+        cs = _branch_first_charset(alt, ignorecase, dotall)
+        if cs is None:
             return True
-        if alt[0] in seen:
+        for prev in firsts:
+            if prev.overlaps(cs):
+                return True
+        firsts.append(cs)
+    return False
+
+
+def _is_delimiter_separated_nested_safe(frame: dict[str, Any]) -> bool:
+    if frame["has_alt"] or frame["has_sub_quant_group"] or frame["has_lookaround"]:
+        return False
+    items = frame["items"]
+    if len(items) < 2:
+        return False
+    if not items[0][3]:
+        delim = items[0][2]
+        if not delim.is_empty() and all(not delim.overlaps(it[2]) for it in items[1:]):
             return True
-        seen.add(alt[0])
+    if not items[-1][3]:
+        delim = items[-1][2]
+        if not delim.is_empty() and all(not delim.overlaps(it[2]) for it in items[:-1]):
+            return True
     return False
 
 
 def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
-    r"""Static ReDoS screen for policy regex patterns (stdlib `re`).
+    r"""Static alphabet-aware ReDoS screen for policy regex patterns (W9-C1).
 
     Rejects:
-      1. Nested quantifiers across arbitrary group depth (e.g. `(a+)+`,
-         `((a+))+`, `(?:(a+))+`, `([a-z]+){2,}`).
-      2. Backreferences (`\1`..`\9`, `(?P=name)`), which make matching
-         NP-complete in general.
-      3. Adjacent iterating quantifiers without an intervening separator
-         (e.g. `a+a+a+b`, `.*.*b`), which trigger polynomial blowup at 4 KiB.
-      4. Overlapping alternations inside an iterated group (e.g. `(a|aa)+`),
-         while allowing disjoint literal alternations like `(a|b)+` or
-         `(foo|bar|baz)+`.
+      1. Nested quantifiers across arbitrary group depth (`(a+)+`, `((a+))+`,
+         `(?:(a+))+`, `([a-z]+){2,}`), while allowing single-branch repeated
+         groups guarded by a mandatory disjoint delimiter (`(?:\.[a-z0-9]+)*`).
+      2. Backreferences (`\1`..`\9`, `(?P=name)`).
+      3. Overlapping adjacent iterating quantifiers (`LAST(A) ∩ FIRST(B) != ∅`),
+         including through nullable bridges (`a+b*a+`, `\d+\w+`, `.*.*b`),
+         while permitting disjoint adjacent loops (`a+b+`, `[a-z]+[0-9]+`,
+         `\s+\S+`).
+      4. Overlapping alternations inside iterated groups (`(a|aa)+`,
+         `([a-z]|[a-f])+`), while allowing disjoint alternations (`(a|b)+`,
+         `(foo|bar|baz)+`, `([a-z]|[0-9])+`).
     """
+    ignorecase = bool(re.search(r"\(\?[a-z]*i", pattern))
+    dotall = bool(re.search(r"\(\?[a-z]*s", pattern))
+
     stack: list[dict[str, Any]] = []
-    adj_stack: list[bool] = [False]
+    adj_stack: list[_CharSet | None] = [None]
+
+    def _on_atom(
+        first_cs: _CharSet,
+        last_cs: _CharSet,
+        all_cs: _CharSet,
+        q: tuple[bool, bool] | None,
+        pos: int,
+    ) -> tuple[bool, str] | None:
+        if stack:
+            stack[-1]["charset"] = stack[-1]["charset"].union(all_cs)
+            stack[-1]["items"].append((first_cs, last_cs, all_cs, q is not None))
+        if q is not None:
+            is_iter, is_nullable = q
+            if stack:
+                stack[-1]["has_quant"] = True
+            prev = adj_stack[-1]
+            if is_iter:
+                if prev is not None and prev.overlaps(first_cs):
+                    return (True, f"overlapping adjacent iterating quantifiers near index {pos}: {pattern!r}")
+                adj_stack[-1] = prev.union(last_cs) if (prev is not None and is_nullable) else last_cs
+            else:
+                if not is_nullable:
+                    adj_stack[-1] = None
+        else:
+            adj_stack[-1] = None
+        return None
+
     i, n = 0, len(pattern)
     while i < n:
         c = pattern[i]
@@ -157,40 +383,25 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
             if i + 1 < n and pattern[i + 1] in "123456789":
                 return (True, f"backreference \\{pattern[i + 1]} near index {i}: {pattern!r}")
             atom_start = i
+            code = pattern[i + 1] if i + 1 < n else ""
             i += 2
+            if code in "bBAZ":
+                continue
+            cs = _CharSet.from_escape(code, ignorecase)
             q, j = _read_quantifier(pattern, i) if i < n else (None, i)
-            if q is not None:
-                if stack:
-                    stack[-1]["has_quant"] = True
-                if q and adj_stack[-1]:
-                    return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
-                adj_stack[-1] = bool(q)
-                i = j
-            else:
-                adj_stack[-1] = False
+            err = _on_atom(cs, cs, cs, q, atom_start)
+            if err:
+                return err
+            i = j
             continue
         if c == "[":
             atom_start = i
-            i += 1
-            if i < n and pattern[i] == "^":
-                i += 1
-            if i < n and pattern[i] == "]":
-                i += 1
-            while i < n and pattern[i] != "]":
-                if pattern[i] == "\\":
-                    i += 1
-                i += 1
-            i += 1
+            cs, i = _parse_char_class(pattern, i, ignorecase)
             q, j = _read_quantifier(pattern, i) if i < n else (None, i)
-            if q is not None:
-                if stack:
-                    stack[-1]["has_quant"] = True
-                if q and adj_stack[-1]:
-                    return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
-                adj_stack[-1] = bool(q)
-                i = j
-            else:
-                adj_stack[-1] = False
+            err = _on_atom(cs, cs, cs, q, atom_start)
+            if err:
+                return err
+            i = j
             continue
         if c == "(":
             if pattern.startswith("(?#", i):
@@ -199,6 +410,7 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                 continue
             i += 1
             body_start = i
+            is_lookaround = False
             if i < n and pattern[i] == "?":
                 i += 1
                 if i < n and pattern[i] == "P":
@@ -210,11 +422,14 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                     elif i < n and pattern[i] == "=":
                         return (True, f"named backreference (?P=...) near index {i}: {pattern!r}")
                 elif i < n and pattern[i] in "<=":
+                    is_lookaround = True
                     i += 1
                     if i < n and pattern[i - 1] == "<" and pattern[i] in "=!":
                         i += 1
                     body_start = i
                 elif i < n and pattern[i] in ":!":
+                    if pattern[i] == "!":
+                        is_lookaround = True
                     i += 1
                     body_start = i
                 else:
@@ -226,49 +441,78 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                     elif i < n and pattern[i] == ")":
                         i += 1
                         continue
-            stack.append({"has_quant": False, "body_start": body_start})
-            adj_stack.append(False)
+            stack.append({
+                "has_quant": False,
+                "has_alt": False,
+                "has_sub_quant_group": False,
+                "has_lookaround": False,
+                "body_start": body_start,
+                "charset": _CharSet.empty(),
+                "items": [],
+                "is_lookaround": is_lookaround,
+            })
+            adj_stack.append(None)
             continue
         if c == ")":
             if not stack:
                 return (False, "unbalanced (compile would have failed)")
             frame = stack.pop()
-            adj_stack.pop()
+            inner_tail = adj_stack.pop()
             body = pattern[frame["body_start"] : i]
             q, j = _read_quantifier(pattern, i + 1) if i + 1 < n else (None, i + 1)
-            if q is not None:
-                if q and frame["has_quant"]:
-                    return (True, f"nested quantifier near index {i}: {pattern!r}")
-                if q and _has_overlapping_alternation(body):
-                    return (True, f"overlapping alternation in iterated group near index {i}: {pattern!r}")
+            if frame["is_lookaround"]:
                 if stack:
-                    stack[-1]["has_quant"] = True
-                if q and adj_stack[-1]:
-                    return (True, f"adjacent iterating quantifiers near index {i}: {pattern!r}")
-                adj_stack[-1] = bool(q)
+                    stack[-1]["has_lookaround"] = True
+                    if frame["has_quant"]:
+                        stack[-1]["has_quant"] = True
+                i = j if q is not None else i + 1
+                continue
+            grp_all = frame["charset"] if not frame["charset"].is_empty() else _CharSet.any_char(dotall)
+            if not frame["has_alt"] and frame["items"]:
+                grp_first = frame["items"][0][0] if not frame["items"][0][3] else grp_all
+                grp_last = frame["items"][-1][1] if not frame["items"][-1][3] else grp_all
+            else:
+                grp_first = grp_all
+                grp_last = grp_all
+            if q is not None:
+                is_iter, _ = q
+                if is_iter and frame["has_quant"] and not _is_delimiter_separated_nested_safe(frame):
+                    return (True, f"nested quantifier near index {i}: {pattern!r}")
+                if is_iter and _has_overlapping_alternation(body, ignorecase, dotall):
+                    return (True, f"overlapping alternation in iterated group near index {i}: {pattern!r}")
+                if stack and frame["has_quant"]:
+                    stack[-1]["has_sub_quant_group"] = True
+                err = _on_atom(grp_first, grp_last, grp_all, q, i)
+                if err:
+                    return err
                 i = j
             else:
-                if stack and frame["has_quant"]:
-                    stack[-1]["has_quant"] = True
-                adj_stack[-1] = False
+                if stack:
+                    if frame["has_quant"]:
+                        stack[-1]["has_quant"] = True
+                        stack[-1]["has_sub_quant_group"] = True
+                    stack[-1]["charset"] = stack[-1]["charset"].union(grp_all)
+                    stack[-1]["items"].append((grp_first, grp_last, grp_all, frame["has_quant"]))
+                adj_stack[-1] = inner_tail
                 i += 1
             continue
         if c == "|":
-            adj_stack[-1] = False
+            if stack:
+                stack[-1]["has_alt"] = True
+            adj_stack[-1] = None
+            i += 1
+            continue
+        if c in "^$":
             i += 1
             continue
         atom_start = i
+        cs = _CharSet.any_char(dotall) if c == "." else _CharSet.from_char(c, ignorecase)
         i += 1
         q, j = _read_quantifier(pattern, i) if i < n else (None, i)
-        if q is not None:
-            if stack:
-                stack[-1]["has_quant"] = True
-            if q and adj_stack[-1]:
-                return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
-            adj_stack[-1] = bool(q)
-            i = j
-        else:
-            adj_stack[-1] = False
+        err = _on_atom(cs, cs, cs, q, atom_start)
+        if err:
+            return err
+        i = j
     return (False, "")
 
 class ReasonCode(str, Enum):

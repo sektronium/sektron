@@ -24,7 +24,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 
 # Tool version, used as the SARIF driver version. Bump with the release.
-TOOL_VERSION = "0.1.1"
+TOOL_VERSION = "0.1.2"
 
 # An adapter verdict is ~200 bytes of JSON. Anything larger is junk or an
 # attempt to exhaust the runner's memory: capture_output=True used to hold
