@@ -4,6 +4,15 @@ All notable changes to `sektron` are documented in this file.
 This repository follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](https://keepachangelog.com/).
 Detailed per-finding security records (root cause, regression proof, and declared limits) live in [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) and map directly to [`docs/TAXONOMY.md`](docs/TAXONOMY.md).
 
+## `v0.1.2` — Version Alignment, Alphabet-Aware ReDoS Screen (`W9-C1`) & Taxonomy `v1.2`
+
+### Security & Fixes
+* **`packages/sektron-gate` `[SEK-2026-009 / BF-03 / W9-C1]`:** Narrowed the load-time static ReDoS screen using exact ASCII + 4-partition non-ASCII alphabet intersection (`LAST(A) ∩ FIRST(B)`). Disjoint adjacent quantifiers (`^a+b+$`, `^[a-z]+[0-9]+$`, `^\s+\S+$`) and mandatory disjoint-delimiter repeated groups (`^[a-z0-9]+(?:\.[a-z0-9]+)*$`) now pass without false positives, while overlapping loops (`^\d+\w+$`, `^a+b*a+$`, `(?i)^a+A+$`) and nested quantifiers (`^((a+))+$`, `^(a|aa)+$`) remain rejected at load time.
+
+### Changed
+* **Workspace version alignment (`0.1.2`):** Aligned `Cargo.toml` (`sektron-ssrf 0.1.2`), `packages/sektron-gate/pyproject.toml` (`0.1.2`), and `tools/sektron-ctk/run_ctk.py` (`TOOL_VERSION = "0.1.2"`), resolving the `0.1.0`/`0.1.1` version skew.
+* **Documentation:** Published Boundary Failure Taxonomy **`v1.2`** (`31/31` verified classes: added `BF-30` validator/executor differential with C1/C2 + UTS46/IDNA sub-pattern and `BF-31` error-as-success result; clarified `BF-14` two faces and `BF-19` concurrent instance) and added `SEK-2026-009` to `docs/SECURITY_FIXES.md`.
+
 ## `v0.1.1` — Consolidated Security Hardening & Boundary Taxonomy `v1.1`
 
 ### Security

@@ -1,4 +1,4 @@
-# Security Fixes Ledger (`v0.1.0` → `v0.1.1`)
+# Security Fixes Ledger (`v0.1.0` → `v0.1.2`)
 
 Every security fix in `sektron` is recorded using a fixed 6-field structure so engineers, TPRM reviewers, and auditors can verify what broke, what invariant replaced it, how regression is proven, and where the fix stops.
 
@@ -59,3 +59,10 @@ Every security fix in `sektron` is recorded using a fixed 6-field structure so e
 * **Invariant enforced:** `tool.driver.version` emits `TOOL_VERSION` (`0.1.1`) and `tool.driver.rules` declares one rule per corpus vector ID.
 * **Regression proof:** `TestRunCtk.test_sarif_driver_version_and_rules`.
 * **Declared limit:** Structural SARIF 2.1.0 export for CTK verdicts; full GRC/OSCAL multi-control mapping belongs to engagement-specific profiles.
+
+### `SEK-2026-009` · `BF-03` (`CWE-1333`) · Medium (False-Positive Reduction) · Fixed in `v0.1.2`
+* **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py` (`_CharSet`, `_parse_char_class`, `has_nested_quantifier`)
+* **Failure before fix:** The `v0.1.1` static ReDoS screen rejected any pair of adjacent iterating quantifiers regardless of character alphabet (causing ~37% false positives on safe policy regexes such as `^a+b+$`, `^[a-z]+[0-9]+$`, `^\s+\S+$`, and delimiter-separated repeated groups like `^[a-z0-9]+(?:\.[a-z0-9]+)*$`).
+* **Invariant enforced:** Adjacent iterating quantifiers are checked via exact ASCII + 4-partition non-ASCII alphabet intersection (`LAST(A) ∩ FIRST(B) != ∅`), preserving overlap detection across nullable bridges (`^a+b*a+$`, `^a+b?a+$`), inline `(?i)` flags (`(?i)^a+A+$`), and overlapping shorthands (`^\d+\w+$`), while permitting disjoint adjacent loops (`^a+b+$`, `^[a-z]+[0-9]+$`) and single-branch repeated groups guarded by a mandatory disjoint delimiter.
+* **Regression proof:** `TestSektronGate.test_w9_c1_alphabet_aware_redos_screen` (`PYTHONPATH=packages/sektron-gate/src python3 -B -W error -m unittest discover -s packages/sektron-gate/tests`).
+* **Declared limit:** Conservative structural screen for stdlib `re`; complex lookarounds or multi-branch nested groups remain conservatively rejected rather than evaluated with a full NFA equivalence solver.

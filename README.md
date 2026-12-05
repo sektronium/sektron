@@ -70,6 +70,6 @@ python3 scripts/verify_traceability.py
 Apache-2.0 — see [`LICENSE`](LICENSE). Libraries are open-source and free to use; adversarial MCP assessments and custom vendor qualification engagements are available on request.
 
 ## Security Taxonomy & Fix Ledger
-* [`docs/TAXONOMY.md`](docs/TAXONOMY.md) — Public Boundary Failure Taxonomy `v1.1` (`29/29` verified classes `BF-01`–`BF-29`)
-* [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) — Structured 6-field security fix records (`SEK-2026-001`–`SEK-2026-008`)
+* [`docs/TAXONOMY.md`](docs/TAXONOMY.md) — Public Boundary Failure Taxonomy `v1.2` (`31/31` verified classes `BF-01`–`BF-31`)
+* [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) — Structured 6-field security fix records (`SEK-2026-001`–`SEK-2026-009`)
 * [`docs/LIMITS.md`](docs/LIMITS.md) — Explicit scope and non-goals for every component
