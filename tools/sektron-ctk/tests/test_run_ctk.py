@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import hashlib
+import reference_adapter  # noqa: E402
 import run_ctk  # noqa: E402
 
 REAL_VECTORS = Path(__file__).resolve().parent.parent / "vectors"
@@ -107,7 +109,7 @@ class TestRunCtk(unittest.TestCase):
         # driver.version must be the tool version, not the corpus version,
         # and every ruleId in results must have a rule (W8-5).
         report = {
-            "corpus_version": "sektron-ctk-v0.1.4-smoke",
+            "corpus_version": "sektron-ctk-v0.1.1-smoke",
             "vectors": [
                 {
                     "id": "CTK-001",
@@ -137,6 +139,110 @@ class TestRunCtk(unittest.TestCase):
         self.assertNotIn("smoke", driver["version"])
         self.assertEqual({r["id"] for r in driver["rules"]}, {"CTK-001", "CTK-006"})
         self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "CTK-006")
+
+
+    def test_wave9_runner_manifest_and_confinement_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "outside.json"
+            outside.write_text("{}", encoding="utf-8")
+            outside_sha = "sha256:" + hashlib.sha256(outside.read_bytes()).hexdigest()
+
+            vdir = tmp / "vectors"
+            vdir.mkdir()
+            rej = vdir / "rej.json"
+            rej.write_text("{}", encoding="utf-8")
+            rej_sha = "sha256:" + hashlib.sha256(rej.read_bytes()).hexdigest()
+
+            _write_manifest(vdir, [
+                {"id": "V1", "file": "../outside.json", "family": "F1", "failure_mode": "esc", "expected": "REJECT", "sha256": outside_sha},
+            ])
+            self.assertIn("escapes vectors dir", self._run_main(vdir))
+
+            (vdir / "expected_verdicts.json").write_text(json.dumps({
+                "vectors": [{"id": "V1", "file": "rej.json", "family": "F1", "failure_mode": "x", "expected": "REJECT", "sha256": rej_sha}]
+            }), encoding="utf-8")
+            self.assertIn("corpus_version", self._run_main(vdir))
+
+            _write_manifest(vdir, [
+                {"id": "DUP", "file": "rej.json", "family": "F1", "failure_mode": "a", "expected": "REJECT", "sha256": rej_sha},
+                {"id": "DUP", "file": "rej.json", "family": "F1", "failure_mode": "b", "expected": "REJECT", "sha256": rej_sha},
+            ])
+            self.assertIn("duplicate vector id", self._run_main(vdir))
+
+            _write_manifest(vdir, [
+                {"id": "V1", "file": "rej.json", "family": "F1", "failure_mode": "a", "expected": "REJECT", "sha256": rej_sha},
+            ])
+            with patch.object(sys, "argv", ["run_ctk.py", "--partner-cmd", "echo", "--vectors-dir", str(vdir), "--timeout=-1"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    run_ctk.main()
+            self.assertIn("positive finite", str(ctx.exception))
+
+            bad = tmp / "str_err.py"
+            bad.write_text('import json, sys; print(json.dumps({"verdict": "REJECT", "errors": "BOOM"})); sys.exit(1)\n', encoding="utf-8")
+            verdict, errs, _rc = run_ctk.invoke_adapter(f"{sys.executable} {bad} {{bundle}}", rej)
+            self.assertEqual(verdict, "PROTOCOL_ERROR")
+            self.assertTrue(any("list" in e for e in errs))
+
+    def test_wave9_reference_adapter_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            def base():
+                pol = {"allowlist": ["read_file"], "denylist": ["exec_shell"], "human_gate_tools": []}
+                ev1 = {"seq": 1, "ts": 100, "rpc_id": 1, "prev_hash": "sha256:genesis",
+                       "tool": "read_file", "outcome": "EXECUTED", "args": {"path": "/a"}}
+                tr = [ev1]
+                return {"policy": pol, "trace": tr, "human_gates": [], "manifest": {
+                    "event_count": 1, "trace_digest": reference_adapter.sha256_obj(tr),
+                    "policy_digest": reference_adapter.sha256_obj(pol),
+                }}
+
+            b = base()
+            ev1 = b["trace"][0]
+            ev1["ts"] = float("nan")
+            ev2 = {"seq": 2, "ts": -999, "rpc_id": 2, "prev_hash": "sha256:x", "tool": "read_file", "outcome": "EXECUTED", "args": {}}
+            b["trace"] = [ev1, ev2]
+            b["manifest"]["event_count"] = 2
+            p = tmp / "c1.json"
+            p.write_text(json.dumps(b), encoding="utf-8")
+            self.assertIn("TIMESTAMP_ROLLBACK", reference_adapter.verify_bundle(p))
+
+            b = base()
+            b["trace"][0]["seq"] = True
+            b["trace"][0]["ts"] = True
+            b["manifest"]["event_count"] = True
+            b["manifest"]["trace_digest"] = reference_adapter.sha256_obj(b["trace"])
+            p = tmp / "c2.json"
+            p.write_text(json.dumps(b), encoding="utf-8")
+            errs = reference_adapter.verify_bundle(p)
+            self.assertIn("SEQUENCE_GAP", errs)
+            self.assertIn("TIMESTAMP_ROLLBACK", errs)
+            self.assertIn("EVENT_COUNT_MISMATCH", errs)
+
+            for idx, mut in enumerate((
+                lambda d: d["trace"][0].__setitem__("rpc_id", [1]),
+                lambda d: d["trace"][0].__setitem__("tool", ["read_file"]),
+                lambda d: d.__setitem__("human_gates", 123),
+                lambda d: d.__setitem__("human_gates", [{"receipt_id": ["r1"]}]),
+                lambda d: d["trace"][0].__setitem__("args", {"x": "\ud800"}),
+            )):
+                b = base()
+                mut(b)
+                p = tmp / f"c_{idx}.json"
+                p.write_text(json.dumps(b, ensure_ascii=True), encoding="utf-8")
+                self.assertTrue(reference_adapter.verify_bundle(p))
+
+            b = base()
+            b["policy"]["human_gate_tools"] = ["read_file"]
+            b["trace"][0]["args"] = []
+            b["trace"][0]["gate_receipt_id"] = "r1"
+            b["human_gates"] = [{"receipt_id": "r1", "tool": "read_file", "args_digest": reference_adapter.sha256_obj({})}]
+            b["manifest"]["policy_digest"] = reference_adapter.sha256_obj(b["policy"])
+            b["manifest"]["trace_digest"] = reference_adapter.sha256_obj(b["trace"])
+            p = tmp / "c8.json"
+            p.write_text(json.dumps(b), encoding="utf-8")
+            errs = reference_adapter.verify_bundle(p)
+            self.assertIn("MALFORMED_BUNDLE", errs)
 
 
 if __name__ == "__main__":

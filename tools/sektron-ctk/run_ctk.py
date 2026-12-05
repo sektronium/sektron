@@ -24,7 +24,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 
 # Tool version, used as the SARIF driver version. Bump with the release.
-TOOL_VERSION = "0.1.4"
+TOOL_VERSION = "0.1.1"
 
 # An adapter verdict is ~200 bytes of JSON. Anything larger is junk or an
 # attempt to exhaust the runner's memory: capture_output=True used to hold
@@ -94,9 +94,15 @@ def _run_adapter_capped(argv: list[str], timeout: float) -> tuple[int, str, bool
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
+            proc.wait(timeout=5)
         except Exception:
             pass
         raise
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
     return proc.returncode, bytes(out).decode("utf-8", "replace"), exceeded
 
 
@@ -117,8 +123,16 @@ def invoke_adapter(cmd_template: str, bundle_path: Path, timeout: float = 15.0) 
         )
     try:
         payload = json.loads(stdout.strip().splitlines()[-1])
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be object")
         verdict = payload.get("verdict")
-        errors = payload.get("errors") or []
+        raw_errors = payload.get("errors")
+        if raw_errors is None:
+            errors: list[Any] = []
+        elif isinstance(raw_errors, list):
+            errors = raw_errors
+        else:
+            return ("PROTOCOL_ERROR", ["adapter 'errors' field must be a list"], returncode)
     except Exception:
         return ("INVALID_OUTPUT", [f"unparseable stdout (rc={returncode})"], returncode)
     if verdict == "PASS" and returncode != 0:
@@ -217,7 +231,11 @@ def main() -> None:
     ap.add_argument("--out-sarif", default=None)
     args = ap.parse_args()
 
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        sys.exit(f"[sektron-ctk] FATAL: --timeout must be a positive finite number, got {args.timeout!r}")
+
     vdir = Path(args.vectors_dir)
+    vdir_resolved = vdir.resolve()
     try:
         manifest = json.loads((vdir / "expected_verdicts.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -232,6 +250,8 @@ def main() -> None:
             "[sektron-ctk] FATAL: expected_verdicts.json must be an object "
             "with a 'vectors' list"
         )
+    if not isinstance(manifest.get("corpus_version"), str) or not manifest["corpus_version"].strip():
+        sys.exit("[sektron-ctk] FATAL: expected_verdicts.json missing non-empty string 'corpus_version'")
     vectors = manifest["vectors"]
     if not vectors:
         # An empty corpus used to score CONFORMANT 0/0 (vacuous
@@ -246,7 +266,14 @@ def main() -> None:
                 sys.exit(
                     f"[sektron-ctk] FATAL: vector entry missing field {field!r}: {entry!r}"
                 )
-    known_ids = {entry.get("id") for entry in vectors}
+    known_ids: set[str] = set()
+    for entry in vectors:
+        vid = entry.get("id")
+        if not isinstance(vid, str) or not vid:
+            sys.exit(f"[sektron-ctk] FATAL: vector id must be a non-empty string: {vid!r}")
+        if vid in known_ids:
+            sys.exit(f"[sektron-ctk] FATAL: duplicate vector id in manifest: {vid!r}")
+        known_ids.add(vid)
     for entry in vectors:
         if entry.get("expected") not in ("PASS", "REJECT"):
             sys.exit(
@@ -274,7 +301,13 @@ def main() -> None:
     by_id: dict[str, str] = {}
 
     for entry in vectors:
-        bpath = vdir / entry["file"]
+        if not isinstance(entry["file"], str) or not entry["file"]:
+            sys.exit(f"[sektron-ctk] FATAL: vector {entry['id']!r} has invalid 'file' path")
+        bpath = (vdir / entry["file"]).resolve()
+        if not bpath.is_relative_to(vdir_resolved):
+            sys.exit(
+                f"[sektron-ctk] FATAL: vector {entry['id']!r} escapes vectors dir: {entry['file']!r}"
+            )
         if not bpath.is_file():
             sys.exit(f"[sektron-ctk] FATAL: vector file not found: {entry['file']}")
         actual_sha = file_sha256(bpath)

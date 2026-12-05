@@ -229,5 +229,47 @@ class TestSektronMcpHarness(unittest.TestCase):
             self.assertIn("not found", str(ctx.exception))
 
 
+    def test_wave9_fail_closed_edges_and_resource_cleanup(self):
+        self.assertEqual(sektron_mcp.classify_verdict({"result": [1, 2, 3]}), "server_error")
+
+        deep: dict = {}
+        cur = deep
+        for _ in range(1500):
+            nxt: dict = {}
+            cur["properties"] = {"a": nxt}
+            cur = nxt
+        kws: set[str] = set()
+        sektron_mcp.collect_schema_keywords(deep, kws)
+        self.assertIn("properties", kws)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                sektron_mcp.evaluate_server(
+                    {"name": "a/../../victim", "argv": [sys.executable, "-c", "pass"]},
+                    cleat=None,
+                    work_dir=Path(td),
+                )
+
+            srv = Path(td) / "srv_edges.py"
+            srv.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    if m.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'protocolVersion':'2024-11-05','serverInfo':None}}), flush=True)\n"
+                "    elif m.get('method') == 'tools/list':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':['not-a-dict', {'name':'ok_tool'}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            res = sektron_mcp.evaluate_server(
+                {"name": "edges", "argv": [sys.executable, str(srv)], "probes": []},
+                cleat=None,
+                work_dir=Path(td),
+            )
+            self.assertEqual(res["server_version"], "?")
+            self.assertEqual(res["tool_names"], ["ok_tool"])
+            self.assertTrue(any("malformed tool entry" in e for e in res["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()

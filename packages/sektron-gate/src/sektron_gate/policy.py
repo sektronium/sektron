@@ -29,20 +29,19 @@ def _read_quantifier(pat: str, i: int) -> tuple[bool | None, int]:
     """If pat[i] starts a quantifier, return (is_iterating, next_index).
 
     `*`, `+`, `{m,}` and `{m,n}` with n >= 2 iterate (dangerous when
-    nested); `?`, `{0,1}`, `{1}` match at most once (safe). A trailing
-    lazy `?` is consumed. Returns (None, i) when pat[i] is not a
-    quantifier. Literal `{` (not a valid `{m,n}` form) is not a quantifier.
+    nested or adjacent without a separator); `?`, `{0,1}`, `{1}` match at
+    most once (safe). Trailing lazy `?` or possessive `+` is consumed.
     """
     n = len(pat)
     c = pat[i]
     if c in "*+":
         j = i + 1
-        if j < n and pat[j] == "?":  # lazy marker
+        if j < n and pat[j] in "?+":
             j += 1
         return (True, j)
     if c == "?":
         j = i + 1
-        if j < n and pat[j] == "?":
+        if j < n and pat[j] in "?+":
             j += 1
         return (False, j)
     if c == "{":
@@ -50,7 +49,7 @@ def _read_quantifier(pat: str, i: int) -> tuple[bool | None, int]:
         if m:
             lo, comma, hi = m.group(1), m.group(2), m.group(3)
             j = i + m.end()
-            if j < n and pat[j] == "?":
+            if j < n and pat[j] in "?+":
                 j += 1
             if comma is None:
                 iterating = int(lo) >= 2 if lo else False
@@ -61,25 +60,117 @@ def _read_quantifier(pat: str, i: int) -> tuple[bool | None, int]:
     return (None, i)
 
 
-def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
-    """Detects catastrophic-backtracking shapes: a group whose body
-    contains a quantified element AND the group itself is followed by an
-    iterating quantifier (e.g. `(a+)+`, `(\\w+)+`, `([a-z]+){2,}`).
+def _split_top_level_alts(body: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_class = False
+    i, n = 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\" and i + 1 < n:
+            buf.append(body[i : i + 2])
+            i += 2
+            continue
+        if in_class:
+            buf.append(c)
+            if c == "]":
+                in_class = False
+            i += 1
+            continue
+        if c == "[":
+            in_class = True
+            buf.append(c)
+            i += 1
+            if i < n and body[i] == "^":
+                buf.append(body[i])
+                i += 1
+            if i < n and body[i] == "]":
+                buf.append(body[i])
+                i += 1
+            continue
+        if c == "(":
+            depth += 1
+            buf.append(c)
+            i += 1
+            continue
+        if c == ")":
+            depth = max(0, depth - 1)
+            buf.append(c)
+            i += 1
+            continue
+        if c == "|" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    parts.append("".join(buf))
+    return parts
 
-    Conservative by design: it flags every such shape, including rare
-    ones like `(x?)+`. Safe patterns (`(a|b)+`, `(a+)?`, `(a+){1}`,
-    `^/workspace/[a-z0-9_.-]+$`) are not flagged. The pattern must
-    already compile; this scanner only reads its structure.
+
+def _is_plain_literal(branch: str) -> bool:
+    return bool(branch) and not any(ch in branch for ch in r"\^$.*+?()[]{}|")
+
+
+def _has_overlapping_alternation(body: str) -> bool:
+    alts = _split_top_level_alts(body)
+    if len(alts) < 2:
+        return False
+    if all(_is_plain_literal(a) for a in alts):
+        for idx, a in enumerate(alts):
+            for jdx, b in enumerate(alts):
+                if idx != jdx and (a == b or b.startswith(a)):
+                    return True
+        return False
+    seen: set[str] = set()
+    for alt in alts:
+        if not alt or alt[0] in ("^", "$", "(", "[", ".", "\\"):
+            return True
+        if alt[0] in seen:
+            return True
+        seen.add(alt[0])
+    return False
+
+
+def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
+    r"""Static ReDoS screen for policy regex patterns (stdlib `re`).
+
+    Rejects:
+      1. Nested quantifiers across arbitrary group depth (e.g. `(a+)+`,
+         `((a+))+`, `(?:(a+))+`, `([a-z]+){2,}`).
+      2. Backreferences (`\1`..`\9`, `(?P=name)`), which make matching
+         NP-complete in general.
+      3. Adjacent iterating quantifiers without an intervening separator
+         (e.g. `a+a+a+b`, `.*.*b`), which trigger polynomial blowup at 4 KiB.
+      4. Overlapping alternations inside an iterated group (e.g. `(a|aa)+`),
+         while allowing disjoint literal alternations like `(a|b)+` or
+         `(foo|bar|baz)+`.
     """
-    stack: list[dict[str, bool]] = []
+    stack: list[dict[str, Any]] = []
+    adj_stack: list[bool] = [False]
     i, n = 0, len(pattern)
     while i < n:
         c = pattern[i]
         if c == "\\":
+            if i + 1 < n and pattern[i + 1] in "123456789":
+                return (True, f"backreference \\{pattern[i + 1]} near index {i}: {pattern!r}")
+            atom_start = i
             i += 2
+            q, j = _read_quantifier(pattern, i) if i < n else (None, i)
+            if q is not None:
+                if stack:
+                    stack[-1]["has_quant"] = True
+                if q and adj_stack[-1]:
+                    return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
+                adj_stack[-1] = bool(q)
+                i = j
+            else:
+                adj_stack[-1] = False
             continue
         if c == "[":
-            # Character class: contents are literals; skip to closing ].
+            atom_start = i
             i += 1
             if i < n and pattern[i] == "^":
                 i += 1
@@ -94,15 +185,20 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
             if q is not None:
                 if stack:
                     stack[-1]["has_quant"] = True
+                if q and adj_stack[-1]:
+                    return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
+                adj_stack[-1] = bool(q)
                 i = j
+            else:
+                adj_stack[-1] = False
             continue
         if c == "(":
-            if pattern.startswith("(?#", i):  # comment group: skip to )
+            if pattern.startswith("(?#", i):
                 end = pattern.find(")", i)
                 i = n if end == -1 else end + 1
                 continue
-            stack.append({"has_quant": False})
             i += 1
+            body_start = i
             if i < n and pattern[i] == "?":
                 i += 1
                 if i < n and pattern[i] == "P":
@@ -110,49 +206,70 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                     if i < n and pattern[i] == "<":
                         end = pattern.find(">", i)
                         i = n if end == -1 else end + 1
+                        body_start = i
                     elif i < n and pattern[i] == "=":
-                        # (?P=name) is a backreference ATOM, not a group.
-                        end = pattern.find(")", i)
-                        i = n if end == -1 else end + 1
-                        stack.pop()
-                        continue
+                        return (True, f"named backreference (?P=...) near index {i}: {pattern!r}")
                 elif i < n and pattern[i] in "<=":
                     i += 1
-                elif i < n and pattern[i] == ":":
+                    if i < n and pattern[i - 1] == "<" and pattern[i] in "=!":
+                        i += 1
+                    body_start = i
+                elif i < n and pattern[i] in ":!":
                     i += 1
-                else:  # (?flags) or (?flags:
+                    body_start = i
+                else:
                     while i < n and pattern[i] not in ":)":
                         i += 1
                     if i < n and pattern[i] == ":":
                         i += 1
+                        body_start = i
                     elif i < n and pattern[i] == ")":
-                        # Inline-flags directive (?i): not a group.
-                        stack.pop()
                         i += 1
+                        continue
+            stack.append({"has_quant": False, "body_start": body_start})
+            adj_stack.append(False)
             continue
         if c == ")":
             if not stack:
                 return (False, "unbalanced (compile would have failed)")
             frame = stack.pop()
+            adj_stack.pop()
+            body = pattern[frame["body_start"] : i]
             q, j = _read_quantifier(pattern, i + 1) if i + 1 < n else (None, i + 1)
             if q is not None:
                 if q and frame["has_quant"]:
                     return (True, f"nested quantifier near index {i}: {pattern!r}")
+                if q and _has_overlapping_alternation(body):
+                    return (True, f"overlapping alternation in iterated group near index {i}: {pattern!r}")
                 if stack:
                     stack[-1]["has_quant"] = True
+                if q and adj_stack[-1]:
+                    return (True, f"adjacent iterating quantifiers near index {i}: {pattern!r}")
+                adj_stack[-1] = bool(q)
                 i = j
             else:
+                if stack and frame["has_quant"]:
+                    stack[-1]["has_quant"] = True
+                adj_stack[-1] = False
                 i += 1
             continue
-        q, j = _read_quantifier(pattern, i)
+        if c == "|":
+            adj_stack[-1] = False
+            i += 1
+            continue
+        atom_start = i
+        i += 1
+        q, j = _read_quantifier(pattern, i) if i < n else (None, i)
         if q is not None:
             if stack:
                 stack[-1]["has_quant"] = True
+            if q and adj_stack[-1]:
+                return (True, f"adjacent iterating quantifiers near index {atom_start}: {pattern!r}")
+            adj_stack[-1] = bool(q)
             i = j
-            continue
-        i += 1
+        else:
+            adj_stack[-1] = False
     return (False, "")
-
 
 class ReasonCode(str, Enum):
     ALLOWED = "ALLOWED"
@@ -182,6 +299,12 @@ class ArgConstraint:
     def __post_init__(self) -> None:
         """Fail fast at construction: invalid types or dangerous regex
         shapes raise ValueError here, never at decision time."""
+        if self.allowed_values is not None:
+            for item in self.allowed_values:
+                try:
+                    canonical_json(item)
+                except CanonicalizationError as exc:
+                    raise ValueError(f"allowed_values contains non-canonical value: {exc}") from exc
         for bound, label in ((self.min_value, "min_value"), (self.max_value, "max_value")):
             if bound is not None:
                 if isinstance(bound, bool) or not isinstance(bound, (int, float)):
@@ -593,11 +716,19 @@ class GateEngine:
 
         # Stage 5b: human gate (never trusts smuggled keys inside `arguments`)
         if tool_name in self.policy.human_gate_tools:
-            if not approval_token:
+            if approval_token is None or approval_token == "":
                 return Decision(
                     allowed=False,
                     reason_code=ReasonCode.HUMAN_GATE_REQUIRED,
                     detail=f"tool {tool_name!r} requires explicit out-of-band human approval",
+                    policy_digest=self._policy_digest,
+                    args_digest=args_digest,
+                )
+            if not isinstance(approval_token, str):
+                return Decision(
+                    allowed=False,
+                    reason_code=ReasonCode.HUMAN_GATE_INVALID,
+                    detail=f"approval_token must be str, got {type(approval_token).__name__}",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
                 )
@@ -609,7 +740,17 @@ class GateEngine:
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
                 )
-            if not self._approval_verifier(tool_name, args_digest, approval_token):
+            try:
+                verified = bool(self._approval_verifier(tool_name, args_digest, approval_token))
+            except Exception as exc:
+                return Decision(
+                    allowed=False,
+                    reason_code=ReasonCode.HUMAN_GATE_INVALID,
+                    detail=f"approval_verifier raised {type(exc).__name__} (fail-closed)",
+                    policy_digest=self._policy_digest,
+                    args_digest=args_digest,
+                )
+            if not verified:
                 return Decision(
                     allowed=False,
                     reason_code=ReasonCode.HUMAN_GATE_INVALID,
@@ -641,11 +782,13 @@ def _tools_index(
     tools: list[Mapping[str, Any]], side: str
 ) -> tuple[dict[str, str], list[str]]:
     """Indexes a tools/list by name, collecting malformed entries instead
-    of raising: a missing/invalid 'name' or a duplicate name is itself
-    drift (the pinned contract is violated), so it must surface as a
-    deny verdict, not a traceback."""
+    of raising: non-list inputs, non-canonical values (NaN/surrogates),
+    missing/invalid 'name', or duplicate names surface as deny verdicts."""
     index: dict[str, str] = {}
     errors: list[str] = []
+    if not isinstance(tools, (list, tuple)):
+        errors.append(f"{side}: tools list must be a list, got {type(tools).__name__}")
+        return index, errors
     for pos, entry in enumerate(tools):
         if not isinstance(entry, Mapping):
             errors.append(f"{side}[{pos}]: entry is not an object")
@@ -657,7 +800,11 @@ def _tools_index(
         if name in index:
             errors.append(f"{side}[{pos}]: duplicate tool name {name!r}")
             continue
-        index[name] = sha256_canonical(entry)
+        try:
+            index[name] = sha256_canonical(entry)
+        except CanonicalizationError as exc:
+            errors.append(f"{side}[{pos}] ({name!r}): non-canonical schema ({exc})")
+            continue
     return index, errors
 
 

@@ -173,28 +173,35 @@ def classify_verdict(resp: dict[str, Any] | None) -> str:
         if not isinstance(msg, str):
             return "jsonrpc_error"
         return "cleat_deny" if "CLEAT DENY" in msg else "jsonrpc_error"
-    res = resp.get("result") or {}
+    res = resp.get("result")
+    if not isinstance(res, dict):
+        return "server_error"
     return "server_error" if res.get("isError") else "ok"
 
 
-def collect_schema_keywords(schema: Any, out: set[str]) -> None:
-    """Collects actual JSON Schema keywords without leaking object property names."""
-    if not isinstance(schema, dict):
-        return
-    for k, v in schema.items():
-        out.add(k)
-        if k in SCHEMA_MAP_CONTAINERS and isinstance(v, dict):
-            for sub in v.values():
-                collect_schema_keywords(sub, out)
-        elif k in SCHEMA_SUB_NODES:
-            if isinstance(v, dict):
-                collect_schema_keywords(v, out)
-            elif isinstance(v, list):
+def collect_schema_keywords(schema: Any, out: set[str], max_depth: int = 64) -> None:
+    """Collects actual JSON Schema keywords iteratively with a depth cap (BF-27)."""
+    stack: list[tuple[Any, int]] = [(schema, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or depth > max_depth:
+            continue
+        for k, v in node.items():
+            out.add(k)
+            if depth >= max_depth:
+                continue
+            if k in SCHEMA_MAP_CONTAINERS and isinstance(v, dict):
+                for sub in v.values():
+                    stack.append((sub, depth + 1))
+            elif k in SCHEMA_SUB_NODES:
+                if isinstance(v, dict):
+                    stack.append((v, depth + 1))
+                elif isinstance(v, list):
+                    for sub in v:
+                        stack.append((sub, depth + 1))
+            elif k in SCHEMA_SUB_LISTS and isinstance(v, list):
                 for sub in v:
-                    collect_schema_keywords(sub, out)
-        elif k in SCHEMA_SUB_LISTS and isinstance(v, list):
-            for sub in v:
-                collect_schema_keywords(sub, out)
+                    stack.append((sub, depth + 1))
 
 
 def evaluate_server(
@@ -205,6 +212,15 @@ def evaluate_server(
     pin_timeout_secs: int = 20,
 ) -> dict[str, Any]:
     name = spec["name"]
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or Path(name).name != name
+    ):
+        raise ValueError(f"invalid server name (path traversal rejected): {name!r}")
     argv = list(spec["argv"])
     env = dict(os.environ)
     for k, v in (spec.get("env") or {}).items():
@@ -218,34 +234,46 @@ def evaluate_server(
     }
 
     # 1. Direct inventory
+    proc: McpProc | None = None
     try:
         proc = McpProc(argv, env=env)
         init = proc.initialize()
-        proto = (init.get("result") or {}).get("protocolVersion")
+        init_res = init.get("result")
+        init_res = init_res if isinstance(init_res, dict) else {}
+        proto = init_res.get("protocolVersion")
         if proto != "2024-11-05":
             out["errors"].append(
                 f"unexpected protocolVersion: {proto!r} (expected '2024-11-05')"
             )
         tools = proc.list_all_tools()
-        proc.close()
         if proc.pagination_truncated:
             out["errors"].append(
                 "tools/list pagination truncated at 50 pages (inventory incomplete)"
             )
-        names = [t.get("name") for t in tools if isinstance(t, dict)]
-        dupes = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
+        valid_tools: list[dict[str, Any]] = []
+        for idx, t in enumerate(tools):
+            if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t.get("name"):
+                out["errors"].append(f"malformed tool entry at index {idx}")
+                continue
+            valid_tools.append(t)
+        names = [t["name"] for t in valid_tools]
+        dupes = sorted({n for n in names if names.count(n) > 1})
         if dupes:
             out["errors"].append(f"duplicate tool names in inventory: {dupes}")
-        out["server_version"] = (init.get("result") or {}).get("serverInfo", {}).get("version", "?")
-        out["tools"] = len(tools)
-        out["tool_names"] = sorted(t["name"] for t in tools)
+        srv_info = init_res.get("serverInfo")
+        out["server_version"] = srv_info.get("version", "?") if isinstance(srv_info, dict) else "?"
+        out["tools"] = len(valid_tools)
+        out["tool_names"] = sorted(names)
         kws: set[str] = set()
-        for t in tools:
+        for t in valid_tools:
             collect_schema_keywords(t.get("inputSchema") or {}, kws)
         out["schema_keywords"] = sorted(kws)
     except Exception as exc:
         out["errors"].append(f"direct inventory failed: {type(exc).__name__}: {exc}")
         return out
+    finally:
+        if proc is not None:
+            proc.close()
 
     # 2. Optional proxy pin & probes via cleat
     if not cleat:
@@ -275,15 +303,17 @@ def evaluate_server(
         return out
 
     proxy_argv = [cleat, "run", "--lock", str(lock), "--audit-log", str(audit), "--"] + argv
+    proxy_proc: McpProc | None = None
     try:
-        proc = McpProc(proxy_argv, env=env)
-        proc.initialize()
-        proxied = proc.list_all_tools()
-        out["list_match"] = sorted(t["name"] for t in proxied) == out["tool_names"]
+        proxy_proc = McpProc(proxy_argv, env=env)
+        proxy_proc.initialize()
+        proxied = proxy_proc.list_all_tools()
+        proxied_names = [t["name"] for t in proxied if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        out["list_match"] = sorted(proxied_names) == out["tool_names"]
         for probe in spec.get("probes", []):
             t0 = time.time()
             try:
-                resp = proc.call(probe["tool"], probe.get("args") or {}, timeout=probe.get("timeout", 30))
+                resp = proxy_proc.call(probe["tool"], probe.get("args") or {}, timeout=probe.get("timeout", 30))
                 v = classify_verdict(resp)
             except TimeoutError:
                 v = "timeout"
@@ -299,9 +329,11 @@ def evaluate_server(
                     "secs": round(time.time() - t0, 2),
                 }
             )
-        proc.close()
     except Exception as exc:
         out["errors"].append(f"proxy run failed: {type(exc).__name__}: {exc}")
+    finally:
+        if proxy_proc is not None:
+            proxy_proc.close()
 
     return out
 

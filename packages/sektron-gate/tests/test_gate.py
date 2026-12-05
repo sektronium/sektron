@@ -312,5 +312,43 @@ class TestSektronGate(unittest.TestCase):
         self.assertEqual(r_bad.modified, ("read_file",))
 
 
+    def test_wave9_redos_bypasses_and_fail_closed_edges(self):
+        for bad in (
+            r"^((a+))+$",
+            r"^(?:(a+))+$",
+            r"^(a|aa)+$",
+            r"^a+a+a+a+b$",
+            r"^(a+)\1+b$",
+            r"^(?P<x>a+)(?P=x)+$",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                ArgConstraint(regex_patterns=(bad,))
+        self.assertIsNone(ArgConstraint(regex_patterns=(r"^(foo|bar|baz)+$",)).validate("foobarbaz"))
+
+        with self.assertRaises(ValueError):
+            Policy.from_json('{"allowlist":["t"],"arg_constraints":{"t":{"x":{"allowed_values":[NaN]}}}}')
+
+        for pinned, live in (
+            ([{"name": "t", "x": float("nan")}], [{"name": "t"}]),
+            ([{"name": "t", "d": "\ud800"}], [{"name": "t"}]),
+            (None, [{"name": "t"}]),
+        ):
+            res = verify_tools_list(pinned, live)  # type: ignore[arg-type]
+            self.assertFalse(res.ok)
+            self.assertEqual(res.reason_code, ReasonCode.TOOL_SHADOWING_DETECTED)
+            self.assertTrue(res.errors)
+
+        pol = Policy(allowlist=frozenset({"del"}), human_gate_tools=frozenset({"del"}))
+        eng_boom = GateEngine(pol, approval_verifier=lambda _t, _d, _tok: (_ for _ in ()).throw(RuntimeError("down")))
+        dec_boom = eng_boom.evaluate("del", {}, approval_token="tok")
+        self.assertFalse(dec_boom.allowed)
+        self.assertEqual(dec_boom.reason_code, ReasonCode.HUMAN_GATE_INVALID)
+
+        eng_ok = GateEngine(pol, approval_verifier=lambda _t, _d, _tok: True)
+        dec_bool = eng_ok.evaluate("del", {}, approval_token=True)  # type: ignore[arg-type]
+        self.assertFalse(dec_bool.allowed)
+        self.assertEqual(dec_bool.reason_code, ReasonCode.HUMAN_GATE_INVALID)
+
+
 if __name__ == "__main__":
     unittest.main()
