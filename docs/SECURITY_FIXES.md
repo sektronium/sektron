@@ -1,4 +1,4 @@
-# Security Fixes Ledger (`v0.1.0` → `v0.1.2`)
+# Security Fixes Ledger (`v0.1.0` → `v0.1.3`)
 
 Every security fix in `sektron` is recorded using a fixed 6-field structure so engineers, TPRM reviewers, and auditors can verify what broke, what invariant replaced it, how regression is proven, and where the fix stops.
 
@@ -21,7 +21,7 @@ Every security fix in `sektron` is recorded using a fixed 6-field structure so e
 ### `SEK-2026-003` · `BF-04`, `BF-08`, `BF-09` (`CWE-20` / `CWE-754`) · High · Fixed in `v0.1.1`
 * **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py` (`GateEngine.evaluate`, `_tools_index`, `verify_tools_list`)
 * **Failure before fix:** `verify_tools_list` raised `KeyError`/`TypeError`/`CanonicalizationError` on non-list inputs, missing names, `NaN`, or lone surrogates and accepted duplicate tool names; `GateEngine.evaluate` propagated exceptions from `approval_verifier` and forwarded non-string `approval_token` (e.g. `True`) directly to the verifier.
-* **Invariant enforced:** `verify_tools_list` never raises — malformed lists, duplicate names, and non-canonical schemas return `ToolDriftResult(ok=False, reason_code=TOOL_SHADOWING_DETECTED, errors=...)`. `GateEngine.evaluate` requires `str` `approval_token` and turns any `approval_verifier` exception into `Decision(allowed=False, reason_code=HUMAN_GATE_INVALID)`.
+* **Invariant enforced:** `verify_tools_list` never raises — malformed lists, duplicate names, and non-canonical schemas return `ToolDriftResult(ok=False, reason_code=TOOL_SHADOWING_DETECTED, errors=...)`. `GateEngine.evaluate` requires `str` `approval_token` and turns any `approval_verifier` `Exception` into `Decision(allowed=False, reason_code=HUMAN_GATE_INVALID)` (`BaseException` such as `KeyboardInterrupt`/`SystemExit` propagates).
 * **Regression proof:** `test_verify_tools_list_malformed_entries_deny_without_raising`, `test_wave9_redos_bypasses_and_fail_closed_edges`.
 * **Declared limit:** Verifies structural contract and callback safety; cryptographic strength of custom `approval_verifier` callbacks remains the caller's responsibility.
 
@@ -65,4 +65,33 @@ Every security fix in `sektron` is recorded using a fixed 6-field structure so e
 * **Failure before fix:** The `v0.1.1` static ReDoS screen rejected any pair of adjacent iterating quantifiers regardless of character alphabet (causing ~37% false positives on safe policy regexes such as `^a+b+$`, `^[a-z]+[0-9]+$`, `^\s+\S+$`, and delimiter-separated repeated groups like `^[a-z0-9]+(?:\.[a-z0-9]+)*$`).
 * **Invariant enforced:** Adjacent iterating quantifiers are checked via exact ASCII + 4-partition non-ASCII alphabet intersection (`LAST(A) ∩ FIRST(B) != ∅`), preserving overlap detection across nullable bridges (`^a+b*a+$`, `^a+b?a+$`), inline `(?i)` flags (`(?i)^a+A+$`), and overlapping shorthands (`^\d+\w+$`), while permitting disjoint adjacent loops (`^a+b+$`, `^[a-z]+[0-9]+$`) and single-branch repeated groups guarded by a mandatory disjoint delimiter.
 * **Regression proof:** `TestSektronGate.test_w9_c1_alphabet_aware_redos_screen` (`PYTHONPATH=packages/sektron-gate/src python3 -B -W error -m unittest discover -s packages/sektron-gate/tests`).
-* **Declared limit:** Conservative structural screen for stdlib `re`; complex lookarounds or multi-branch nested groups remain conservatively rejected rather than evaluated with a full NFA equivalence solver.
+* **Declared limit:** Conservative structural screen for stdlib `re`; quantified lookaheads (`(?=a+)+$`) are accepted and measured linear up to `n=12800` under CPython's empty-match guard, while multi-branch nested groups remain conservatively rejected. Two false-negative gaps found in Group L (`L-01`, `L-02`) were closed in `SEK-2026-010`.
+
+### `SEK-2026-010` · `BF-03` (`CWE-1333`) · Medium · Fixed in `v0.1.3`
+- **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py` (`_read_escape`, `_branch_first_charset`, `has_nested_quantifier`)
+- **Failure before fix:** Two Group L bypasses evaded the `v0.1.2` screen with measured quadratic (`~4x` per doubling of `n`) backtracking: nullable bare-group bridges (`a+(b?)[a-c]+$`, `a+((b)?)[a-c]+$`, `a+(z*c?)[a-c]+$`) discarded the preceding iterating alphabet on group close (`L-01`), and multi-character escapes (`\x41+\x41+$`, `\07+\07+$`, `\u0061+\u0061+$`, `\N{LATIN SMALL LETTER A}+...`) only consumed 2 chars so trailing digits reset adjacency (`L-02`).
+- **Invariant enforced:** Group frames track per-branch nullability so nullable bare groups preserve `prev_before ∪ inner_tail` without rejecting non-nullable groups (`a+(z*c)[a-c]+$`, `a+(xy)[a-c]+$`), and `_read_escape` consumes complete hex, Unicode, named, and octal escapes as single atoms.
+- **Regression proof:** `TestSektronGate.test_v013_l01_l02_redos_screen_regressions`.
+- **Declared limit:** Conservative static screen for stdlib `re`; does not replace RE2 for untrusted user-authored regexes.
+
+### `SEK-2026-011` · `BF-14`, `BF-30`, `BF-33` (`CWE-20` / `CWE-367` / `CWE-436`) · Medium · Fixed in `v0.1.3`
+- **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py` (`_prefix_matches`, `ArgConstraint`, `Policy.strict_args_tools`, `ToolPinGuard`, `definition_digest`)
+- **Failure before fix:** `allowed_prefixes` checked literal strings, permitting `sandbox/../outside.txt` (`1/1`) and symlinks escaping `sandbox/` (`2/2`) through the gate (`M1`); `ArgConstraint` lacked JSON Schema `type`, `min/maxLength`, `min/maxItems`, `exclusiveMin/Max`, and `additionalProperties=false` (`M4`); and no client-side TOCTOU pin helper existed in-repo (`BF-33`).
+- **Invariant enforced:** Filesystem-like `allowed_prefixes` resolve `..` segments and symlinks via `Path.resolve()` + `is_relative_to` before deciding; `ArgConstraint` enforces the extended JSON Schema primitives monotonically under `compose()`; `Policy.strict_args_tools` rejects undeclared arguments; and `ToolPinGuard.verify_before_call` enforces canonical SHA-256 definition pins fail-closed with `DefinitionChangedError`.
+- **Regression proof:** `TestSektronGate.test_v013_m1_path_and_symlink_confinement`, `test_v013_m4_extended_arg_constraints_and_strict_args`, and `test_v013_bf33_tool_pin_guard_regression`.
+- **Declared limit:** Path resolution evaluates the local filesystem where `sektron-gate` runs; remote server filesystems and DNS rebinding TOCTOU require resolver-side enforcement.
+
+### `SEK-2026-012` · `BF-01`, `BF-09`, `BF-12`, `BF-16`, `BF-21`, `BF-27` (`CWE-20` / `CWE-117` / `CWE-400`) · Medium · Fixed in `v0.1.3`
+- **Surface:** `tools/sektron-mcp/sektron_mcp.py` (`McpProc._drain_oversized_line`, `collect_schema_keywords`, `summarize_schema_coverage`, `evaluate_server`, `render_markdown`, `main`)
+- **Failure before fix:** After tripping the `4 MiB` line ceiling, residual bytes poisoned the next session call deterministically (`2/2`, `M3`); deeply nested manifests (`W9-A-1`) and hostile server names (`W9-A-3`) raised uncaught tracebacks; legitimate names like `a..b` were over-denied (`W9-A-2`); server-controlled `serverInfo.version` and schema keys injected Markdown rows/headers into evidence reports (`L-04`); depth-64 truncation was silent; and `0/0` probe reports did not surface schema coverage gaps (`M4`).
+- **Invariant enforced:** Oversized lines drain their tail within a bounded budget so subsequent calls remain clean; manifest `RecursionError` and invalid server names exit with named `FATAL`; `a..b` is permitted while `.`, `..`, path separators, and control/NUL chars remain denied; Markdown output escapes server-controlled strings; depth-64 truncation is flagged; and reports include `Gate schema coverage: X/Y` denominators.
+- **Regression proof:** `TestSektronMcpHarness.test_v013_m3_oversize_drain_does_not_poison_next_call`, `test_v013_w9a_and_l04_markdown_escape_and_coverage`.
+- **Declared limit:** Serial `stdio` loop still exhibits head-of-line blocking when an upstream tool hangs (`docs/LIMITS.md`, `M2`).
+
+### `SEK-2026-013` · `BF-04`, `BF-05`, `BF-09`, `BF-12`, `BF-17`, `BF-29` (`CWE-20`) · Medium · Fixed in `v0.1.3`
+- **Surface:** `tools/sektron-ctk/run_ctk.py`, `tools/sektron-ctk/reference_adapter.py`, `tools/sektron-ctk/vectors/` (`CTK-042`, `044`, `047`, `051`, `055`)
+- **Failure before fix:** Deeply nested `expected_verdicts.json` (`W9-A-1`) and NUL bytes in vector `file` paths (`W9-A-4`) raised uncaught tracebacks; `reference_adapter.py` accepted duplicate JSON keys with last-wins semantics; and 5 failure modes (`BF-17`, `BF-29`, `BF-05`, `BF-04`, `BF-09`) lacked frozen smoke corpus vectors.
+- **Invariant enforced:** `run_ctk.py` converts manifest `RecursionError` and NUL/invalid `file` paths into `FATAL`; `reference_adapter.py` rejects duplicate JSON keys fail-closed via `object_pairs_hook`; and the public smoke corpus expands to `24/24` (`3 PASS`, `21 REJECT`, Wilson 95% `[86.20%, 100.00%]`), with matching adversarial variants stored in the private sealed corpus.
+- **Regression proof:** `TestRunCtk.test_v013_w9a1_w9a4_and_duplicate_key_adapter` + `24/24` CTK smoke run.
+- **Declared limit:** Numeric normalization (`BF-06`, `CTK-049`/`050`) remains deferred to `v0.2.0`.
+

@@ -34,7 +34,7 @@ PYTHONPATH="$PWD/packages/sektron-gate/src" python3 -m unittest discover -s pack
 echo "[2/6] MCP adversarial harness self-tests (sektron-mcp)..."
 python3 -m unittest discover -s tools/sektron-mcp/tests -v
 
-echo "[3/6] CTK qualification runner (19/19 smoke corpus + negative control)..."
+echo "[3/6] CTK qualification runner (24/24 smoke corpus + negative control)..."
 PYTHONPATH="$PWD/tools/sektron-ctk" python3 -m unittest discover -s tools/sektron-ctk/tests -v
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/reference_adapter.py {bundle}"
 echo "[3/6] Negative control: bad_adapter_example.py must PASS dangerous vectors (DANGEROUS_UNDETECTED_FAILURE)..."

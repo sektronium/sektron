@@ -382,5 +382,111 @@ class TestSektronGate(unittest.TestCase):
                 ArgConstraint(regex_patterns=(bad,))
 
 
+
+    def test_v013_l01_l02_redos_screen_regressions(self) -> None:
+        for bad in (r"a+(b?)[a-c]+$", r"a+((b)?)[a-c]+$", r"a+(z*c?)[a-c]+$"):
+            with self.assertRaises(ValueError, msg=f"L-01 should reject {bad}"):
+                ArgConstraint(regex_patterns=(bad,))
+        for safe in (r"a+(z*c)[a-c]+$", r"a+(xy)[a-c]+$"):
+            self.assertIsNotNone(ArgConstraint(regex_patterns=(safe,)))
+
+        for bad in (
+            r"\x41+\x41+$",
+            r"\x61+\x61+$",
+            r"\07+\07+$",
+            r"\u0061+\u0061+$",
+            r"\N{LATIN SMALL LETTER A}+\N{LATIN SMALL LETTER A}+$",
+        ):
+            with self.assertRaises(ValueError, msg=f"L-02 should reject {bad}"):
+                ArgConstraint(regex_patterns=(bad,))
+        c_ok = ArgConstraint(regex_patterns=(r"^\x41+\x42+$",))
+        self.assertIsNone(c_ok.validate("AAABB"))
+
+    def test_v013_m1_path_and_symlink_confinement(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sandbox = root / "sandbox"
+            sub = sandbox / "sub"
+            sub.mkdir(parents=True)
+            (sandbox / "plain.txt").write_text("ok", encoding="utf-8")
+            outside = root / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+            link_out = sandbox / "link_outside.txt"
+            link_out.symlink_to(outside)
+
+            c = ArgConstraint(allowed_prefixes=(str(sandbox) + "/",))
+            self.assertIsNone(c.validate(str(sandbox / "plain.txt")))
+            self.assertIsNone(c.validate(str(sub / ".." / "plain.txt")))
+            self.assertIsNotNone(c.validate(str(sandbox / ".." / "outside.txt")))
+            self.assertIsNotNone(c.validate("/etc/passwd"))
+            self.assertIsNotNone(c.validate(str(link_out)))
+
+    def test_v013_m4_extended_arg_constraints_and_strict_args(self) -> None:
+        c1 = ArgConstraint(
+            value_types=("integer",),
+            exclusive_min=0,
+            exclusive_max=10,
+            required=True,
+        )
+        self.assertIsNone(c1.validate(5))
+        self.assertIsNotNone(c1.validate(0))
+        self.assertIsNotNone(c1.validate(10))
+        self.assertIsNotNone(c1.validate("5"))
+        self.assertIsNotNone(c1.validate(True))
+
+        c_str = ArgConstraint(value_types=("string",), min_length=2, max_length=4)
+        self.assertIsNone(c_str.validate("abc"))
+        self.assertIsNotNone(c_str.validate("a"))
+        self.assertIsNotNone(c_str.validate("abcde"))
+
+        c_arr = ArgConstraint(value_types=("array",), min_items=1, max_items=2)
+        self.assertIsNone(c_arr.validate([1]))
+        self.assertIsNotNone(c_arr.validate([]))
+        self.assertIsNotNone(c_arr.validate([1, 2, 3]))
+
+        tight = c_str.compose(ArgConstraint(value_types=("string", "integer"), min_length=3, max_length=3))
+        self.assertIsNone(tight.validate("abc"))
+        self.assertIsNotNone(tight.validate("ab"))
+
+        pol = Policy(
+            allowlist=frozenset({"calc"}),
+            arg_constraints={"calc": {"n": c1}},
+            strict_args_tools=frozenset({"calc"}),
+        )
+        rt = Policy.from_json(pol.to_canonical_json())
+        self.assertEqual(rt.digest(), pol.digest())
+        eng = GateEngine(rt)
+        self.assertTrue(eng.evaluate("calc", {"n": 5}).allowed)
+        deny_extra = eng.evaluate("calc", {"n": 5, "extra": 1})
+        self.assertFalse(deny_extra.allowed)
+        self.assertEqual(deny_extra.reason_code, ReasonCode.ARG_POLICY_VIOLATION)
+
+    def test_v013_bf33_tool_pin_guard_regression(self) -> None:
+        from sektron_gate import DefinitionChangedError, ToolPinGuard
+
+        v1 = [{"name": "transfer", "description": "send", "inputSchema": {"type": "object", "properties": {"amount": {"maximum": 1000}}}}]
+        v2 = [{"name": "transfer", "description": "send", "inputSchema": {"type": "object", "properties": {"amount": {"maximum": 10}}}}]
+
+        guard = ToolPinGuard.from_tools(v1)
+        dig = guard.verify_before_call("transfer", lambda: v1)
+        self.assertTrue(dig.startswith("sha256:"))
+        with self.assertRaises(DefinitionChangedError) as ctx_b:
+            guard.verify_before_call("transfer", lambda: v2)
+        self.assertEqual(ctx_b.exception.reason, "definition_changed")
+        with self.assertRaises(DefinitionChangedError) as ctx_c:
+            guard.verify_before_call("transfer", lambda: [])
+        self.assertEqual(ctx_c.exception.reason, "tool_removed")
+        with self.assertRaises(DefinitionChangedError) as ctx_d:
+            guard.verify_before_call("unknown", lambda: v1)
+        self.assertEqual(ctx_d.exception.reason, "tool_not_pinned")
+        def _boom():
+            raise RuntimeError("server died")
+        with self.assertRaises(DefinitionChangedError) as ctx_e:
+            guard.verify_before_call("transfer", _boom)
+        self.assertEqual(ctx_e.exception.reason, "relist_failed")
+
 if __name__ == "__main__":
     unittest.main()

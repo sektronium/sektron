@@ -24,7 +24,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 
 # Tool version, used as the SARIF driver version. Bump with the release.
-TOOL_VERSION = "0.1.2"
+TOOL_VERSION = "0.1.3"
 
 # An adapter verdict is ~200 bytes of JSON. Anything larger is junk or an
 # attempt to exhaust the runner's memory: capture_output=True used to hold
@@ -245,6 +245,10 @@ def main() -> None:
         )
     except json.JSONDecodeError as exc:
         sys.exit(f"[sektron-ctk] FATAL: expected_verdicts.json is not valid JSON: {exc}")
+    except RecursionError as exc:
+        sys.exit(f"[sektron-ctk] FATAL: expected_verdicts.json exceeds maximum nesting depth: {exc}")
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.exit(f"[sektron-ctk] FATAL: unable to read expected_verdicts.json: {exc}")
     if not isinstance(manifest, dict) or not isinstance(manifest.get("vectors"), list):
         sys.exit(
             "[sektron-ctk] FATAL: expected_verdicts.json must be an object "
@@ -301,9 +305,17 @@ def main() -> None:
     by_id: dict[str, str] = {}
 
     for entry in vectors:
-        if not isinstance(entry["file"], str) or not entry["file"]:
+        if (
+            not isinstance(entry["file"], str)
+            or not entry["file"]
+            or "\x00" in entry["file"]
+            or any(ord(ch) < 32 for ch in entry["file"])
+        ):
             sys.exit(f"[sektron-ctk] FATAL: vector {entry['id']!r} has invalid 'file' path")
-        bpath = (vdir / entry["file"]).resolve()
+        try:
+            bpath = (vdir / entry["file"]).resolve()
+        except (ValueError, OSError) as exc:
+            sys.exit(f"[sektron-ctk] FATAL: vector {entry['id']!r} has invalid 'file' path: {exc}")
         if not bpath.is_relative_to(vdir_resolved):
             sys.exit(
                 f"[sektron-ctk] FATAL: vector {entry['id']!r} escapes vectors dir: {entry['file']!r}"

@@ -36,10 +36,19 @@ def sha256_obj(obj: object) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate_key:{key}")
+        obj[key] = val
+    return obj
+
+
 def verify_bundle(path: Path) -> list[str]:
     errors: list[str] = []
     try:
-        bundle = json.loads(path.read_text(encoding="utf-8"))
+        bundle = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
     except Exception as exc:
         return [f"MALFORMED_BUNDLE:{exc}"]
 

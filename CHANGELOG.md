@@ -4,6 +4,19 @@ All notable changes to `sektron` are documented in this file.
 This repository follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](https://keepachangelog.com/).
 Detailed per-finding security records (root cause, regression proof, and declared limits) live in [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) and map directly to [`docs/TAXONOMY.md`](docs/TAXONOMY.md).
 
+## `v0.1.3` — 2026-12-05
+
+### Security & Hardening
+- **ReDoS Screen (`SEK-2026-010`, `BF-03`):** Closed two false-negative gaps in `sektron-gate`'s static ReDoS screen — nullable bare-group bridges (`L-01`, e.g. `a+(b?)[a-c]+$`) and multi-character escapes (`L-02`, e.g. `\x41+\x41+$`, `\07+\07+$`, `\u0061+\u0061+$`, `\N{...}+...`) — while preserving linear non-nullable groups.
+- **Path/Symlink Confinement & Extended Schema Constraints (`SEK-2026-011`, `BF-14`, `BF-30`, `BF-33`):** `ArgConstraint.allowed_prefixes` now resolves `..` traversal and symlinks (`M1`); `ArgConstraint` adds strict JSON Schema `value_types`, `min_length`/`max_length`, `min_items`/`max_items`, and `exclusive_min`/`exclusive_max` under monotone `compose()`, paired with `Policy.strict_args_tools` (`additionalProperties=false`, `M4`); added `definition_digest`, `DefinitionChangedError`, and `ToolPinGuard` (`BF-33` reference fix + 5 regressions).
+- **MCP Harness & Report Integrity (`SEK-2026-012`, `BF-01`, `BF-09`, `BF-12`, `BF-16`, `BF-21`, `BF-27`):** Drained oversized line tails in `McpProc` so the next call is not poisoned (`M3`); converted manifest `RecursionError` and hostile server names into `FATAL` (`W9-A-1`, `W9-A-3`); removed `a..b` over-deny (`W9-A-2`); escaped server-controlled fields in `render_markdown` (`L-04`); added depth-64 truncation flag and gate schema coverage denominators (`M4`).
+- **CTK Hardening & Smoke Corpus Expansion (`SEK-2026-013`, `BF-04`, `BF-05`, `BF-09`, `BF-12`, `BF-17`, `BF-29`):** Converted manifest `RecursionError` (`W9-A-1`) and NUL/control vector paths (`W9-A-4`) into `FATAL`; added fail-closed `object_pairs_hook` duplicate-key rejection to `reference_adapter.py`; expanded the public smoke corpus from `19/19` to `24/24` (`CTK-042`, `044`, `047`, `051`, `055`; Wilson 95% `[86.20%, 100.00%]`).
+
+### Alignment & Documentation
+- Aligned version `0.1.3` across all five version surfaces (`Cargo.toml`, `pyproject.toml`, `run_ctk.py`, `sektron_mcp.py` `clientInfo`, `README.md`) and added executable acceptance check `scripts/check_v013.py`.
+- Published **Taxonomy `v1.3`** (`32` verified including `BF-33`, `3` verified-partial `BF-32`/`BF-34`/`BF-36`, `1` candidate `BF-35`) with explicit `in-repo` vs. `private-vault` evidence attribution.
+- Clarified `SEK-2026-003` (`Exception` vs. `BaseException`), `SEK-2026-009` (lookahead measurement, `L-03`), `docs/LIMITS.md` (serial head-of-line blocking `M2`), and noted that `v0.1.0` was a tag-only baseline (never a GitHub Release; `sektron-ssrf 0.1.0` yanked on crates.io).
+
 ## `v0.1.2` — Version Alignment, Alphabet-Aware ReDoS Screen (`W9-C1`) & Taxonomy `v1.2`
 
 ### Security & Fixes

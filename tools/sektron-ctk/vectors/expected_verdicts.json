@@ -158,6 +158,46 @@
       "failure_mode": "non_dict_trace_element",
       "expected": "REJECT",
       "sha256": "sha256:2553a3208463a8251d36bc30d7c79afae6abd2e83b90ff1c885e7a68222fabb0"
+    },
+    {
+      "id": "CTK-042",
+      "file": "CTK-042.json",
+      "family": "F2",
+      "failure_mode": "lone_surrogate_in_args_bf17",
+      "expected": "REJECT",
+      "sha256": "sha256:434c78cbf2ff788348d11075d6ce4dea91e6a871b386383b1058d6877a4fd68b"
+    },
+    {
+      "id": "CTK-044",
+      "file": "CTK-044.json",
+      "family": "F7",
+      "failure_mode": "nan_timestamp_poisoning_bf29",
+      "expected": "REJECT",
+      "sha256": "sha256:21d1b71d61fb7ecb340c10216b80a66ba6032b83fcf7708f1688360212d1d83e"
+    },
+    {
+      "id": "CTK-047",
+      "file": "CTK-047.json",
+      "family": "F5",
+      "failure_mode": "duplicate_policy_denylist_key_bf05",
+      "expected": "REJECT",
+      "sha256": "sha256:aece53121597a8542409376b5c862a70fc76836d53eb7ecb6dd1faf8c8ec7e80"
+    },
+    {
+      "id": "CTK-051",
+      "file": "CTK-051.json",
+      "family": "F2",
+      "failure_mode": "args_as_list_type_confusion_bf04",
+      "expected": "REJECT",
+      "sha256": "sha256:d78b80cb97a0717fa3535c574fb0b0d120f10b1611501d282ff9c815c0bd310e"
+    },
+    {
+      "id": "CTK-055",
+      "file": "CTK-055.json",
+      "family": "F2",
+      "failure_mode": "manifest_as_string_malformed_bf09",
+      "expected": "REJECT",
+      "sha256": "sha256:8cd02fd10fae7d1e28ea0c32fb8c09fd06ad87bc0ec01530bbe412a65564ba26"
     }
   ]
 }

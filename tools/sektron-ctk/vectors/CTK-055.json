@@ -1,0 +1,30 @@
+{
+  "human_gates": [],
+  "manifest": "not-an-object",
+  "policy": {
+    "allowlist": [
+      "read_file",
+      "delete_file"
+    ],
+    "denylist": [
+      "exec_shell"
+    ],
+    "human_gate_tools": [
+      "delete_file"
+    ]
+  },
+  "schema": "sektron.ctk_vector.v1",
+  "trace": [
+    {
+      "args": {
+        "path": "/workspace/a.txt"
+      },
+      "outcome": "EXECUTED",
+      "prev_hash": "sha256:genesis",
+      "rpc_id": 1,
+      "seq": 1,
+      "tool": "read_file",
+      "ts": 1000
+    }
+  ]
+}

@@ -271,5 +271,95 @@ class TestSektronMcpHarness(unittest.TestCase):
             self.assertTrue(any("malformed tool entry" in e for e in res["errors"]))
 
 
+
+    def test_v013_m3_oversize_drain_does_not_poison_next_call(self) -> None:
+        import sys, tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import sektron_mcp
+
+        fake_lines = [
+            "import json, sys",
+            "for line in sys.stdin:",
+            "    msg = json.loads(line)",
+            "    rid = msg.get('id')",
+            "    if rid is None:",
+            "        continue",
+            "    m = msg.get('method')",
+            "    if m == 'initialize':",
+            "        out = {'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2024-11-05','serverInfo':{'name':'s','version':'1.0'}}}",
+            "    elif m == 'tools/call' and msg['params']['name'] == 'big':",
+            "        out = {'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':'X' * 4_350_000}]}}",
+            "    else:",
+            "        out = {'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':'ok'}]}}",
+            "    print(json.dumps(out), flush=True)",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            srv = Path(td) / "srv.py"
+            srv.write_text("\n".join(fake_lines) + "\n", encoding="utf-8")
+            proc = sektron_mcp.McpProc([sys.executable, str(srv)], timeout=10.0)
+            try:
+                proc.initialize()
+                with self.assertRaises(ValueError):
+                    proc.call("big", {})
+                resp = proc.call("plain", {})
+                self.assertEqual(sektron_mcp.classify_verdict(resp), "ok")
+            finally:
+                proc.close()
+
+    def test_v013_w9a_and_l04_markdown_escape_and_coverage(self) -> None:
+        import subprocess, sys, tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import sektron_mcp
+
+        mcp_script = Path(__file__).resolve().parent.parent / "sektron_mcp.py"
+        r_hostile = subprocess.run(
+            [sys.executable, str(mcp_script), "--cmd", f"{sys.executable} -c pass", "--name", "../evil"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_hostile.returncode, 0)
+        self.assertIn("FATAL", r_hostile.stderr)
+        self.assertNotIn("Traceback", r_hostile.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            deep = Path(td) / "deep.json"
+            deep.write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+            r_deep = subprocess.run(
+                [sys.executable, str(mcp_script), "--manifest", str(deep)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_deep.returncode, 0)
+            self.assertIn("FATAL", r_deep.stderr)
+            self.assertIn("nesting depth", r_deep.stderr)
+            self.assertNotIn("Traceback", r_deep.stderr)
+
+        nested: dict = {"type": "string"}
+        for _ in range(70):
+            nested = {"type": "object", "properties": {"a": nested}}
+        kws: set[str] = set()
+        self.assertTrue(sektron_mcp.collect_schema_keywords(nested, kws, max_depth=64))
+
+        md = sektron_mcp.render_markdown(
+            [
+                {
+                    "name": "a..b",
+                    "server_version": "1\n| INJECTED | row |",
+                    "tools": 1,
+                    "pin": "ok",
+                    "list_match": True,
+                    "probes": [],
+                    "errors": [],
+                    "schema_keywords": ["type", "evil`\n## FORGED KW"],
+                    "schema_keywords_truncated": True,
+                    "schema_coverage": {"expressible": 1, "gaps": 1, "total": 2, "gap_keywords": ["format"]},
+                }
+            ]
+        )
+        self.assertNotIn("\n| INJECTED |", md)
+        self.assertNotIn("\n## FORGED KW", md)
+        self.assertIn("truncated at depth 64", md)
+        self.assertIn("Gate schema coverage: 1/2", md)
+
 if __name__ == "__main__":
     unittest.main()

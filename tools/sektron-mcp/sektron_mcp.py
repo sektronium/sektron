@@ -84,11 +84,41 @@ class McpProc:
                 raise EOFError("MCP server closed stdout")
             self.buf += chunk
             if len(self.buf) > MAX_LINE_BYTES:
+                self._drain_oversized_line(fd, deadline)
                 raise ValueError(
                     f"MCP line exceeded {MAX_LINE_BYTES} bytes without newline"
                 )
         line, self.buf = self.buf.split(b"\n", 1)
         return line.decode("utf-8", "replace")
+
+    def _drain_oversized_line(self, fd: int, deadline: float) -> None:
+        """Discards the tail of an oversized JSON-RPC line so the next call
+        is not poisoned by leftover bytes (M3, BF-01), while keeping a strict
+        time/byte ceiling against endless no-newline streams."""
+        assert self.p.stdout is not None
+        nl_idx = self.buf.find(b"\n")
+        if nl_idx != -1:
+            self.buf = self.buf[nl_idx + 1 :]
+            return
+        self.buf = b""
+        drain_deadline = min(deadline, time.time() + 0.5)
+        drained = 0
+        max_drain = MAX_LINE_BYTES * 2
+        while drained < max_drain:
+            remaining = drain_deadline - time.time()
+            if remaining <= 0:
+                return
+            r, _, _ = select.select([fd], [], [], remaining)
+            if not r:
+                return
+            chunk = self.p.stdout.read1(65536)
+            if not chunk:
+                return
+            nl_idx = chunk.find(b"\n")
+            if nl_idx != -1:
+                self.buf = chunk[nl_idx + 1 :]
+                return
+            drained += len(chunk)
 
     def request(self, method: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
         self._id += 1
@@ -114,7 +144,7 @@ class McpProc:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "sektron-mcp", "version": "0.1.0"},
+                "clientInfo": {"name": "sektron-mcp", "version": "0.1.3"},
             },
         )
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -179,8 +209,34 @@ def classify_verdict(resp: dict[str, Any] | None) -> str:
     return "server_error" if res.get("isError") else "ok"
 
 
-def collect_schema_keywords(schema: Any, out: set[str], max_depth: int = 64) -> None:
-    """Collects actual JSON Schema keywords iteratively with a depth cap (BF-27)."""
+GATE_EXPRESSIBLE_KEYWORDS = frozenset(
+    {
+        "type",
+        "required",
+        "enum",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "additionalProperties",
+    }
+)
+GATE_STRUCTURAL_META_KEYWORDS = frozenset(
+    {"$schema", "$id", "title", "description", "default", "examples", "properties"}
+)
+
+
+def collect_schema_keywords(schema: Any, out: set[str], max_depth: int = 64) -> bool:
+    """Collects actual JSON Schema keywords iteratively with a depth cap (BF-27).
+
+    Returns `True` if any sub-schema was truncated at `max_depth`.
+    """
+    truncated = False
     stack: list[tuple[Any, int]] = [(schema, 0)]
     while stack:
         node, depth = stack.pop()
@@ -189,6 +245,12 @@ def collect_schema_keywords(schema: Any, out: set[str], max_depth: int = 64) -> 
         for k, v in node.items():
             out.add(k)
             if depth >= max_depth:
+                if (
+                    (k in SCHEMA_MAP_CONTAINERS and isinstance(v, dict) and v)
+                    or (k in SCHEMA_SUB_NODES and ((isinstance(v, dict) and v) or (isinstance(v, list) and v)))
+                    or (k in SCHEMA_SUB_LISTS and isinstance(v, list) and v)
+                ):
+                    truncated = True
                 continue
             if k in SCHEMA_MAP_CONTAINERS and isinstance(v, dict):
                 for sub in v.values():
@@ -202,6 +264,31 @@ def collect_schema_keywords(schema: Any, out: set[str], max_depth: int = 64) -> 
             elif k in SCHEMA_SUB_LISTS and isinstance(v, list):
                 for sub in v:
                     stack.append((sub, depth + 1))
+    return truncated
+
+
+def summarize_schema_coverage(tools: list[dict[str, Any]]) -> dict[str, Any]:
+    """Counts constraint keywords expressible by `sektron-gate` vs. gaps (M4, BF-14)."""
+    expressible = 0
+    gaps = 0
+    gap_keywords: set[str] = set()
+    for tool in tools:
+        kws: set[str] = set()
+        collect_schema_keywords(tool.get("inputSchema") or {}, kws)
+        for kw in kws:
+            if kw in GATE_STRUCTURAL_META_KEYWORDS:
+                continue
+            if kw in GATE_EXPRESSIBLE_KEYWORDS:
+                expressible += 1
+            else:
+                gaps += 1
+                gap_keywords.add(kw)
+    return {
+        "expressible": expressible,
+        "gaps": gaps,
+        "total": expressible + gaps,
+        "gap_keywords": sorted(gap_keywords),
+    }
 
 
 def evaluate_server(
@@ -215,9 +302,11 @@ def evaluate_server(
     if (
         not isinstance(name, str)
         or not name
+        or name in (".", "..")
         or "/" in name
         or "\\" in name
-        or ".." in name
+        or "\x00" in name
+        or any(ord(ch) < 32 for ch in name)
         or Path(name).name != name
     ):
         raise ValueError(f"invalid server name (path traversal rejected): {name!r}")
@@ -265,9 +354,13 @@ def evaluate_server(
         out["tools"] = len(valid_tools)
         out["tool_names"] = sorted(names)
         kws: set[str] = set()
+        kw_truncated = False
         for t in valid_tools:
-            collect_schema_keywords(t.get("inputSchema") or {}, kws)
+            if collect_schema_keywords(t.get("inputSchema") or {}, kws):
+                kw_truncated = True
         out["schema_keywords"] = sorted(kws)
+        out["schema_keywords_truncated"] = kw_truncated
+        out["schema_coverage"] = summarize_schema_coverage(valid_tools)
     except Exception as exc:
         out["errors"].append(f"direct inventory failed: {type(exc).__name__}: {exc}")
         return out
@@ -338,6 +431,23 @@ def evaluate_server(
     return out
 
 
+def _md_escape(val: Any) -> str:
+    """Escapes server-controlled text for Markdown tables/lines (L-04, BF-16)."""
+    s = str(val)
+    s = s.replace("\r", " ").replace("\n", " ")
+    s = "".join(ch if ord(ch) >= 32 else " " for ch in s)
+    s = s.replace("|", "\\|").replace("`", "\\`")
+    return s
+
+
+def _md_code(val: Any) -> str:
+    """Formats a server-controlled token safely inside a Markdown inline code span (L-04)."""
+    s = str(val).replace("\r", " ").replace("\n", " ")
+    s = "".join(ch if ord(ch) >= 32 else " " for ch in s)
+    s = s.replace("`", "'").replace("|", "\\|")
+    return f"`{s}`"
+
+
 def render_markdown(results: list[dict[str, Any]]) -> str:
     lines = [
         "# sektron-mcp — Black-Box MCP Assessment Report",
@@ -352,25 +462,39 @@ def render_markdown(results: list[dict[str, Any]]) -> str:
         ok = sum(1 for p in r["probes"] if not p.get("changed"))
         lm = "yes" if r.get("list_match") is True else ("—" if r.get("list_match") is None else "NO")
         lines.append(
-            f"| {r['name']} | {r.get('server_version', '?')} | {r.get('tools', '—')} | "
-            f"{r.get('pin', '—')} | {lm} | {ok}/{len(r['probes'])} as expected | {chg} |"
+            f"| {_md_escape(r['name'])} | {_md_escape(r.get('server_version', '?'))} | {r.get('tools', '—')} | "
+            f"{_md_escape(r.get('pin', '—'))} | {lm} | {ok}/{len(r['probes'])} as expected | {chg} |"
         )
     for r in results:
-        lines.extend(["", f"## {r['name']}"])
+        lines.extend(["", f"## {_md_escape(r['name'])}"])
         if r.get("schema_keywords"):
-            lines.append(f"JSON Schema keywords observed: `{'`, `'.join(r['schema_keywords'])}`")
+            kw_rendered = ", ".join(_md_code(k) for k in r["schema_keywords"])
+            trunc_note = " *(truncated at depth 64)*" if r.get("schema_keywords_truncated") else ""
+            lines.append(f"JSON Schema keywords observed: {kw_rendered}{trunc_note}")
+        cov = r.get("schema_coverage")
+        if isinstance(cov, dict) and cov.get("total", 0) > 0:
+            gap_note = ""
+            if cov.get("gap_keywords"):
+                gap_list = ", ".join(_md_code(k) for k in cov["gap_keywords"])
+                gap_note = f" — unexpressed: {gap_list}"
+            lines.append(
+                f"Gate schema coverage: {cov['expressible']}/{cov['total']} constraint keywords "
+                f"expressible ({cov['gaps']} gaps across {r.get('tools', 0)} tools){gap_note}"
+            )
         for err in r["errors"]:
-            lines.append(f"- ERROR: {err}")
+            lines.append(f"- ERROR: {_md_escape(err)}")
         if r["probes"]:
             lines.extend(["", "| Probe | Verdict | Expected | Time |", "| :--- | :--- | :--- | ---: |"])
             for p in r["probes"]:
                 flag = " **CHANGED**" if p["changed"] else ""
-                lines.append(f"| {p['label']} | `{p['verdict']}`{flag} | `{p['expect']}` | {p['secs']}s |")
+                lines.append(
+                    f"| {_md_escape(p['label'])} | {_md_code(p['verdict'])}{flag} | {_md_code(p['expect'])} | {p['secs']}s |"
+                )
     lines.extend(
         [
             "",
             "## Honest Limits",
-            "Black-box `stdio` assessment only. Checks structural pinning, schema keywords, and boundary enforcement; does not audit source code or semantic business logic.",
+            "Black-box `stdio` assessment only. Checks structural pinning and schema keyword coverage; executes boundary probes only when declared in the manifest (`0/0` probes indicates inventory/pin only) and does not audit source code or semantic business logic.",
             "",
         ]
     )
@@ -399,6 +523,10 @@ def main() -> None:
             sys.exit(f"[sektron-mcp] FATAL: manifest file not found: {args.manifest}")
         except json.JSONDecodeError as exc:
             sys.exit(f"[sektron-mcp] FATAL: manifest is not valid JSON: {exc}")
+        except RecursionError as exc:
+            sys.exit(f"[sektron-mcp] FATAL: manifest exceeds maximum nesting depth: {exc}")
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.exit(f"[sektron-mcp] FATAL: unable to read manifest: {exc}")
         raw_servers = manifest.get("servers") if isinstance(manifest, dict) else None
         if not isinstance(raw_servers, list):
             sys.exit("[sektron-mcp] FATAL: manifest must be an object with a 'servers' list")
@@ -414,10 +542,13 @@ def main() -> None:
                 )
             specs.append(spec)
 
-    results = [
-        evaluate_server(spec, cleat=args.cleat, work_dir=work_dir, pin_timeout_secs=args.pin_timeout)
-        for spec in specs
-    ]
+    try:
+        results = [
+            evaluate_server(spec, cleat=args.cleat, work_dir=work_dir, pin_timeout_secs=args.pin_timeout)
+            for spec in specs
+        ]
+    except ValueError as exc:
+        sys.exit(f"[sektron-mcp] FATAL: {exc}")
     md = render_markdown(results)
     if args.out:
         out_path = Path(args.out)

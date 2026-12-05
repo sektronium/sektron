@@ -245,5 +245,47 @@ class TestRunCtk(unittest.TestCase):
             self.assertIn("MALFORMED_BUNDLE", errs)
 
 
+
+    def test_v013_w9a1_w9a4_and_duplicate_key_adapter(self) -> None:
+        import json, subprocess, sys, tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import reference_adapter
+
+        run_ctk_py = Path(__file__).resolve().parent.parent / "run_ctk.py"
+        ref_py = Path(__file__).resolve().parent.parent / "reference_adapter.py"
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "expected_verdicts.json").write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+            r1 = subprocess.run(
+                [sys.executable, str(run_ctk_py), "--vectors-dir", str(d), "--partner-cmd", f"{sys.executable} {ref_py} {{bundle}}"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("FATAL", r1.stderr)
+            self.assertIn("nesting depth", r1.stderr)
+            self.assertNotIn("Traceback", r1.stderr)
+
+            manifest = {
+                "corpus_version": "test-nul",
+                "vectors": [
+                    {"id": "V1", "file": "bad\x00.json", "family": "F1", "failure_mode": "nul", "expected": "REJECT", "sha256": "sha256:0"}
+                ],
+            }
+            (d / "expected_verdicts.json").write_text(json.dumps(manifest), encoding="utf-8")
+            r2 = subprocess.run(
+                [sys.executable, str(run_ctk_py), "--vectors-dir", str(d), "--partner-cmd", f"{sys.executable} {ref_py} {{bundle}}"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("FATAL", r2.stderr)
+            self.assertNotIn("Traceback", r2.stderr)
+
+            dup = d / "dup.json"
+            dup.write_text('{"policy":{"denylist":["exec_shell"],"denylist":[]}}', encoding="utf-8")
+            errs = reference_adapter.verify_bundle(dup)
+            self.assertTrue(any("duplicate_key" in e for e in errs))
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,8 @@ import hmac
 import json
 import math
 import re
+import unicodedata
+from pathlib import Path
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Mapping
@@ -256,6 +258,67 @@ def _is_plain_literal(branch: str) -> bool:
     return bool(branch) and not any(ch in branch for ch in r"\^$.*+?()[]{}|")
 
 
+def _read_escape(
+    pattern: str, idx: int, ignorecase: bool
+) -> tuple[_CharSet | None, int, bool]:
+    r"""Consumes a full regex escape starting at `pattern[idx] == '\\'` (L-02).
+
+    Returns `(charset_or_none_for_anchor, next_index, is_backref)`.
+    Handles multi-char escapes (`\xHH`, `\uHHHH`, `\UNNNNNNNN`, `\N{name}`,
+    octals `\0`, `\0o`, `\0oo`, `\100`..`\377`) as a single atom so trailing
+    digits/braces never reset adjacent-quantifier tracking.
+    """
+    n = len(pattern)
+    if idx + 1 >= n:
+        return (None, idx + 1, False)
+    code = pattern[idx + 1]
+    if code in "bBAZ":
+        return (None, idx + 2, False)
+    if code == "0":
+        j = idx + 2
+        while j < n and j < idx + 4 and pattern[j] in "01234567":
+            j += 1
+        val = int(pattern[idx + 1 : j], 8)
+        return (_CharSet.from_char(chr(val), ignorecase), j, False)
+    if code in "123456789":
+        if (
+            code in "123"
+            and idx + 3 < n
+            and pattern[idx + 2] in "01234567"
+            and pattern[idx + 3] in "01234567"
+        ):
+            val = int(pattern[idx + 1 : idx + 4], 8)
+            return (_CharSet.from_char(chr(val), ignorecase), idx + 4, False)
+        return (None, idx + 2, True)
+    if code == "x":
+        if idx + 4 <= n and all(ch in "0123456789abcdefABCDEF" for ch in pattern[idx + 2 : idx + 4]):
+            val = int(pattern[idx + 2 : idx + 4], 16)
+            return (_CharSet.from_char(chr(val), ignorecase), idx + 4, False)
+        return (_CharSet.any_char(True), idx + 2, False)
+    if code == "u":
+        if idx + 6 <= n and all(ch in "0123456789abcdefABCDEF" for ch in pattern[idx + 2 : idx + 6]):
+            val = int(pattern[idx + 2 : idx + 6], 16)
+            return (_CharSet.from_char(chr(val), ignorecase), idx + 6, False)
+        return (_CharSet.any_char(True), idx + 2, False)
+    if code == "U":
+        if idx + 10 <= n and all(ch in "0123456789abcdefABCDEF" for ch in pattern[idx + 2 : idx + 10]):
+            val = int(pattern[idx + 2 : idx + 10], 16)
+            if 0 <= val <= 0x10FFFF:
+                return (_CharSet.from_char(chr(val), ignorecase), idx + 10, False)
+        return (_CharSet.any_char(True), idx + 2, False)
+    if code == "N" and idx + 2 < n and pattern[idx + 2] == "{":
+        end = pattern.find("}", idx + 3)
+        if end != -1:
+            name = pattern[idx + 3 : end]
+            try:
+                resolved = unicodedata.lookup(name)
+                return (_CharSet.from_char(resolved, ignorecase), end + 1, False)
+            except KeyError:
+                return (_CharSet.any_char(True), end + 1, False)
+        return (_CharSet.any_char(True), idx + 2, False)
+    return (_CharSet.from_escape(code, ignorecase), idx + 2, False)
+
+
 def _branch_first_charset(branch: str, ignorecase: bool, dotall: bool) -> _CharSet | None:
     if not branch:
         return None
@@ -272,11 +335,11 @@ def _branch_first_charset(branch: str, ignorecase: bool, dotall: bool) -> _CharS
                 return None
         return cs
     if c == "\\":
-        if len(branch) < 2 or branch[1] in "bBAZ123456789":
+        cs, next_i, is_backref = _read_escape(branch, 0, ignorecase)
+        if is_backref or cs is None:
             return None
-        cs = _CharSet.from_escape(branch[1], ignorecase)
-        if len(branch) > 2:
-            q, _ = _read_quantifier(branch, 2)
+        if next_i < len(branch):
+            q, _ = _read_quantifier(branch, next_i)
             if q is not None and q[1]:
                 return None
         return cs
@@ -357,9 +420,12 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
         q: tuple[bool, bool] | None,
         pos: int,
     ) -> tuple[bool, str] | None:
+        item_nullable = bool(q[1]) if q is not None else False
         if stack:
             stack[-1]["charset"] = stack[-1]["charset"].union(all_cs)
             stack[-1]["items"].append((first_cs, last_cs, all_cs, q is not None))
+            if not item_nullable:
+                stack[-1]["branch_nullable"] = False
         if q is not None:
             is_iter, is_nullable = q
             if stack:
@@ -380,14 +446,13 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
     while i < n:
         c = pattern[i]
         if c == "\\":
-            if i + 1 < n and pattern[i + 1] in "123456789":
-                return (True, f"backreference \\{pattern[i + 1]} near index {i}: {pattern!r}")
             atom_start = i
-            code = pattern[i + 1] if i + 1 < n else ""
-            i += 2
-            if code in "bBAZ":
+            cs, next_i, is_backref = _read_escape(pattern, i, ignorecase)
+            if is_backref:
+                return (True, f"backreference \\{pattern[i + 1]} near index {i}: {pattern!r}")
+            i = next_i
+            if cs is None:
                 continue
-            cs = _CharSet.from_escape(code, ignorecase)
             q, j = _read_quantifier(pattern, i) if i < n else (None, i)
             err = _on_atom(cs, cs, cs, q, atom_start)
             if err:
@@ -450,6 +515,8 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                 "charset": _CharSet.empty(),
                 "items": [],
                 "is_lookaround": is_lookaround,
+                "branch_nullable": True,
+                "any_branch_nullable": False,
             })
             adj_stack.append(None)
             continue
@@ -467,6 +534,7 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                         stack[-1]["has_quant"] = True
                 i = j if q is not None else i + 1
                 continue
+            grp_nullable = frame["any_branch_nullable"] or frame["branch_nullable"]
             grp_all = frame["charset"] if not frame["charset"].is_empty() else _CharSet.any_char(dotall)
             if not frame["has_alt"] and frame["items"]:
                 grp_first = frame["items"][0][0] if not frame["items"][0][3] else grp_all
@@ -475,14 +543,15 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                 grp_first = grp_all
                 grp_last = grp_all
             if q is not None:
-                is_iter, _ = q
+                is_iter, q_nullable = q
                 if is_iter and frame["has_quant"] and not _is_delimiter_separated_nested_safe(frame):
                     return (True, f"nested quantifier near index {i}: {pattern!r}")
                 if is_iter and _has_overlapping_alternation(body, ignorecase, dotall):
                     return (True, f"overlapping alternation in iterated group near index {i}: {pattern!r}")
                 if stack and frame["has_quant"]:
                     stack[-1]["has_sub_quant_group"] = True
-                err = _on_atom(grp_first, grp_last, grp_all, q, i)
+                eff_q = (is_iter, q_nullable or grp_nullable)
+                err = _on_atom(grp_first, grp_last, grp_all, eff_q, i)
                 if err:
                     return err
                 i = j
@@ -491,14 +560,28 @@ def has_nested_quantifier(pattern: str) -> tuple[bool, str]:
                     if frame["has_quant"]:
                         stack[-1]["has_quant"] = True
                         stack[-1]["has_sub_quant_group"] = True
+                    if not grp_nullable:
+                        stack[-1]["branch_nullable"] = False
                     stack[-1]["charset"] = stack[-1]["charset"].union(grp_all)
                     stack[-1]["items"].append((grp_first, grp_last, grp_all, frame["has_quant"]))
-                adj_stack[-1] = inner_tail
+                prev_before = adj_stack[-1]
+                if grp_nullable:
+                    if prev_before is not None and inner_tail is not None:
+                        adj_stack[-1] = prev_before.union(inner_tail)
+                    elif prev_before is not None:
+                        adj_stack[-1] = prev_before
+                    else:
+                        adj_stack[-1] = inner_tail
+                else:
+                    adj_stack[-1] = inner_tail
                 i += 1
             continue
         if c == "|":
             if stack:
                 stack[-1]["has_alt"] = True
+                if stack[-1]["branch_nullable"]:
+                    stack[-1]["any_branch_nullable"] = True
+                stack[-1]["branch_nullable"] = True
             adj_stack[-1] = None
             i += 1
             continue
@@ -528,6 +611,52 @@ class ReasonCode(str, Enum):
     TOOL_SHADOWING_DETECTED = "TOOL_SHADOWING_DETECTED"
 
 
+_JSON_SCHEMA_TYPES = frozenset(
+    {"string", "integer", "number", "boolean", "array", "object", "null"}
+)
+
+
+def _matches_json_type(value: Any, schema_type: str) -> bool:
+    if schema_type == "null":
+        return value is None
+    if schema_type == "boolean":
+        return isinstance(value, bool)
+    if schema_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if schema_type == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        return not isinstance(value, float) or math.isfinite(value)
+    if schema_type == "string":
+        return isinstance(value, str)
+    if schema_type == "array":
+        return isinstance(value, list)
+    if schema_type == "object":
+        return isinstance(value, dict)
+    return False
+
+
+def _prefix_matches(value: str, prefix: str) -> bool:
+    r"""Checks `allowed_prefixes` with canonical path/symlink resolution (M1, BF-30).
+
+    For filesystem-like prefixes (containing `/` or `\\`, excluding URL schemes `://`),
+    resolves `..` segments and symlinks before checking containment so traversal
+    (`sandbox/../outside.txt`) and symlinks escaping the prefix fail closed.
+    """
+    if "\x00" in value or "\x00" in prefix:
+        return False
+    if "://" not in prefix and ("/" in prefix or "\\" in prefix):
+        try:
+            p_val = Path(value).resolve()
+            p_pre = Path(prefix).resolve()
+        except (OSError, ValueError):
+            return False
+        if prefix.endswith(("/", "\\")) or p_pre.is_dir():
+            return p_val.is_relative_to(p_pre)
+        return str(p_val).startswith(str(p_pre))
+    return value.startswith(prefix)
+
+
 @dataclass(frozen=True)
 class ArgConstraint:
     """Deterministic structural constraint on a single tool argument."""
@@ -537,6 +666,13 @@ class ArgConstraint:
     allowed_suffixes: tuple[str, ...] | None = None
     min_value: int | float | None = None
     max_value: int | float | None = None
+    exclusive_min: int | float | None = None
+    exclusive_max: int | float | None = None
+    min_length: int | None = None
+    max_length: int | None = None
+    min_items: int | None = None
+    max_items: int | None = None
+    value_types: tuple[str, ...] | None = None
     regex_patterns: tuple[str, ...] | None = None
     required: bool = False
 
@@ -549,12 +685,29 @@ class ArgConstraint:
                     canonical_json(item)
                 except CanonicalizationError as exc:
                     raise ValueError(f"allowed_values contains non-canonical value: {exc}") from exc
-        for bound, label in ((self.min_value, "min_value"), (self.max_value, "max_value")):
+        for bound, label in (
+            (self.min_value, "min_value"),
+            (self.max_value, "max_value"),
+            (self.exclusive_min, "exclusive_min"),
+            (self.exclusive_max, "exclusive_max"),
+        ):
             if bound is not None:
                 if isinstance(bound, bool) or not isinstance(bound, (int, float)):
                     raise ValueError(f"{label} must be int or float, got {type(bound).__name__}")
                 if isinstance(bound, float) and not math.isfinite(bound):
                     raise ValueError(f"{label} must be finite (NaN/Infinity rejected)")
+        for count_bound, label in (
+            (self.min_length, "min_length"),
+            (self.max_length, "max_length"),
+            (self.min_items, "min_items"),
+            (self.max_items, "max_items"),
+        ):
+            if count_bound is not None:
+                if isinstance(count_bound, bool) or not isinstance(count_bound, int) or count_bound < 0:
+                    raise ValueError(f"{label} must be a non-negative int, got {count_bound!r}")
+        if self.value_types is not None:
+            if not all(isinstance(t, str) and t in _JSON_SCHEMA_TYPES for t in self.value_types):
+                raise ValueError(f"value_types must contain only valid JSON Schema types: {sorted(_JSON_SCHEMA_TYPES)}")
         for seq, label in (
             (self.allowed_prefixes, "allowed_prefixes"),
             (self.allowed_suffixes, "allowed_suffixes"),
@@ -576,6 +729,10 @@ class ArgConstraint:
 
     def validate(self, value: Any) -> str | None:
         """Returns `None` if valid, otherwise a concise reason string."""
+        if self.value_types is not None:
+            if not any(_matches_json_type(value, t) for t in self.value_types):
+                return f"value type {type(value).__name__} not in allowed value_types {list(self.value_types)}"
+
         if self.allowed_values is not None:
             if not any(
                 type(value) is type(allowed) and value == allowed
@@ -585,7 +742,7 @@ class ArgConstraint:
 
         if self.allowed_prefixes is not None:
             if not isinstance(value, str) or not any(
-                value.startswith(p) for p in self.allowed_prefixes
+                _prefix_matches(value, p) for p in self.allowed_prefixes
             ):
                 return "string does not match allowed_prefixes"
 
@@ -595,7 +752,28 @@ class ArgConstraint:
             ):
                 return "string does not match allowed_suffixes"
 
-        if self.min_value is not None or self.max_value is not None:
+        if self.min_length is not None or self.max_length is not None:
+            if not isinstance(value, str):
+                return "length bound requires string"
+            if self.min_length is not None and len(value) < self.min_length:
+                return f"string length {len(value)} < min_length {self.min_length}"
+            if self.max_length is not None and len(value) > self.max_length:
+                return f"string length {len(value)} > max_length {self.max_length}"
+
+        if self.min_items is not None or self.max_items is not None:
+            if not isinstance(value, list):
+                return "items bound requires list"
+            if self.min_items is not None and len(value) < self.min_items:
+                return f"list length {len(value)} < min_items {self.min_items}"
+            if self.max_items is not None and len(value) > self.max_items:
+                return f"list length {len(value)} > max_items {self.max_items}"
+
+        if (
+            self.min_value is not None
+            or self.max_value is not None
+            or self.exclusive_min is not None
+            or self.exclusive_max is not None
+        ):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return "numeric bound requires int or float"
             if isinstance(value, float) and not math.isfinite(value):
@@ -604,6 +782,10 @@ class ArgConstraint:
                 return f"value {value} < min_value {self.min_value}"
             if self.max_value is not None and value > self.max_value:
                 return f"value {value} > max_value {self.max_value}"
+            if self.exclusive_min is not None and value <= self.exclusive_min:
+                return f"value {value} <= exclusive_min {self.exclusive_min}"
+            if self.exclusive_max is not None and value >= self.exclusive_max:
+                return f"value {value} >= exclusive_max {self.exclusive_max}"
 
         if self.regex_patterns is not None:
             if not isinstance(value, str):
@@ -611,8 +793,6 @@ class ArgConstraint:
             if len(value) > MAX_REGEX_INPUT_LEN:
                 return f"regex input length {len(value)} exceeds limit {MAX_REGEX_INPUT_LEN}"
             for pattern in self.regex_patterns:
-                # Patterns were compiled and screened in __post_init__;
-                # re.compile is cached by the re module, so this is cheap.
                 if _compile_pattern(pattern).fullmatch(value) is None:
                     return f"string failed regex pattern {pattern!r}"
 
@@ -620,7 +800,13 @@ class ArgConstraint:
 
     def compose(self, other: ArgConstraint) -> ArgConstraint:
         """Monotone meet: every value accepted by the result is accepted by BOTH."""
-        # Allowed values: intersection
+        if self.value_types is None:
+            vtypes = other.value_types
+        elif other.value_types is None:
+            vtypes = self.value_types
+        else:
+            vtypes = tuple(t for t in self.value_types if t in other.value_types)
+
         if self.allowed_values is None:
             vals = other.allowed_values
         elif other.allowed_values is None:
@@ -632,7 +818,6 @@ class ArgConstraint:
                 if any(type(v) is type(ov) and v == ov for ov in other.allowed_values)
             )
 
-        # Prefixes: keep prefixes that satisfy both sets (if disjoint -> empty tuple -> fail-closed)
         if self.allowed_prefixes is None:
             prefixes = other.allowed_prefixes
         elif other.allowed_prefixes is None:
@@ -645,7 +830,6 @@ class ArgConstraint:
             ]
             prefixes = tuple(dict.fromkeys(merged_p))
 
-        # Suffixes: keep suffixes satisfying both sets
         if self.allowed_suffixes is None:
             suffixes = other.allowed_suffixes
         elif other.allowed_suffixes is None:
@@ -658,13 +842,15 @@ class ArgConstraint:
             ]
             suffixes = tuple(dict.fromkeys(merged_s))
 
-        # Numeric bounds: max of mins, min of maxs (empty interval min > max fails closed)
         mins = [x for x in (self.min_value, other.min_value) if x is not None]
         maxs = [x for x in (self.max_value, other.max_value) if x is not None]
-        min_v = max(mins) if mins else None
-        max_v = min(maxs) if maxs else None
+        ex_mins = [x for x in (self.exclusive_min, other.exclusive_min) if x is not None]
+        ex_maxs = [x for x in (self.exclusive_max, other.exclusive_max) if x is not None]
+        min_lens = [x for x in (self.min_length, other.min_length) if x is not None]
+        max_lens = [x for x in (self.max_length, other.max_length) if x is not None]
+        min_its = [x for x in (self.min_items, other.min_items) if x is not None]
+        max_its = [x for x in (self.max_items, other.max_items) if x is not None]
 
-        # Regex patterns: conjunction (all patterns from both must match)
         if self.regex_patterns is None:
             pats = other.regex_patterns
         elif other.regex_patterns is None:
@@ -676,8 +862,15 @@ class ArgConstraint:
             allowed_values=vals,
             allowed_prefixes=prefixes,
             allowed_suffixes=suffixes,
-            min_value=min_v,
-            max_value=max_v,
+            min_value=max(mins) if mins else None,
+            max_value=min(maxs) if maxs else None,
+            exclusive_min=max(ex_mins) if ex_mins else None,
+            exclusive_max=min(ex_maxs) if ex_maxs else None,
+            min_length=max(min_lens) if min_lens else None,
+            max_length=min(max_lens) if max_lens else None,
+            min_items=max(min_its) if min_its else None,
+            max_items=min(max_its) if max_its else None,
+            value_types=vtypes,
             regex_patterns=pats,
             required=self.required or other.required,
         )
@@ -694,6 +887,20 @@ class ArgConstraint:
             out["min_value"] = self.min_value
         if self.max_value is not None:
             out["max_value"] = self.max_value
+        if self.exclusive_min is not None:
+            out["exclusive_min"] = self.exclusive_min
+        if self.exclusive_max is not None:
+            out["exclusive_max"] = self.exclusive_max
+        if self.min_length is not None:
+            out["min_length"] = self.min_length
+        if self.max_length is not None:
+            out["max_length"] = self.max_length
+        if self.min_items is not None:
+            out["min_items"] = self.min_items
+        if self.max_items is not None:
+            out["max_items"] = self.max_items
+        if self.value_types is not None:
+            out["value_types"] = list(self.value_types)
         if self.regex_patterns is not None:
             out["regex_patterns"] = list(self.regex_patterns)
         if self.required:
@@ -706,7 +913,7 @@ class ArgConstraint:
             raise ValueError("arg constraint must be an object")
         if "allowed_values" in data and not isinstance(data["allowed_values"], list):
             raise ValueError("allowed_values must be a list")
-        for key in ("allowed_prefixes", "allowed_suffixes", "regex_patterns"):
+        for key in ("allowed_prefixes", "allowed_suffixes", "regex_patterns", "value_types"):
             if key in data:
                 if not isinstance(data[key], list) or not all(
                     isinstance(x, str) for x in data[key]
@@ -720,6 +927,13 @@ class ArgConstraint:
             allowed_suffixes=tuple(data["allowed_suffixes"]) if "allowed_suffixes" in data else None,
             min_value=data.get("min_value"),
             max_value=data.get("max_value"),
+            exclusive_min=data.get("exclusive_min"),
+            exclusive_max=data.get("exclusive_max"),
+            min_length=data.get("min_length"),
+            max_length=data.get("max_length"),
+            min_items=data.get("min_items"),
+            max_items=data.get("max_items"),
+            value_types=tuple(data["value_types"]) if "value_types" in data else None,
             regex_patterns=tuple(data["regex_patterns"]) if "regex_patterns" in data else None,
             required=bool(data.get("required", False)),
         )
@@ -735,6 +949,7 @@ class Policy:
     arg_constraints: Mapping[str, Mapping[str, ArgConstraint]] = field(default_factory=dict)
     human_gate_tools: frozenset[str] = field(default_factory=frozenset)
     max_payload_bytes: int = 1_048_576  # 1 MiB
+    strict_args_tools: frozenset[str] = field(default_factory=frozenset)
 
     def compose(self, other: Policy) -> Policy:
         """Monotone lattice meet: the composed policy never loosens either input."""
@@ -766,10 +981,11 @@ class Policy:
             arg_constraints=merged_constraints,
             human_gate_tools=merged_human,
             max_payload_bytes=merged_cap,
+            strict_args_tools=self.strict_args_tools | other.strict_args_tools,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "allowlist": sorted(self.allowlist),
             "arg_constraints": {
                 tool: {arg: c.to_dict() for arg, c in sorted(args.items())}
@@ -780,6 +996,9 @@ class Policy:
             "human_gate_tools": sorted(self.human_gate_tools),
             "max_payload_bytes": self.max_payload_bytes,
         }
+        if self.strict_args_tools:
+            out["strict_args_tools"] = sorted(self.strict_args_tools)
+        return out
 
     def to_canonical_json(self) -> str:
         return canonical_json(self.to_dict())
@@ -802,7 +1021,7 @@ class Policy:
             raise ValueError("policy JSON must be an object")
         if not isinstance(data.get("deny_all", False), bool):
             raise ValueError("deny_all must be bool")
-        for key in ("denylist", "allowlist", "human_gate_tools"):
+        for key in ("denylist", "allowlist", "human_gate_tools", "strict_args_tools"):
             v = data.get(key, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 raise ValueError(f"{key} must be a list of str")
@@ -826,6 +1045,7 @@ class Policy:
             arg_constraints=constraints,
             human_gate_tools=frozenset(data.get("human_gate_tools", [])),
             max_payload_bytes=max_payload,
+            strict_args_tools=frozenset(data.get("strict_args_tools", [])),
         )
 
 
@@ -935,8 +1155,18 @@ class GateEngine:
                 args_digest=args_digest,
             )
 
-        # Stage 5a: per-argument constraints
+        # Stage 5a: per-argument constraints (+ additionalProperties=false when in strict_args_tools)
         tool_constraints = self.policy.arg_constraints.get(tool_name, {})
+        if tool_name in self.policy.strict_args_tools:
+            extra_keys = sorted(set(cleaned_args.keys()) - set(tool_constraints.keys()))
+            if extra_keys:
+                return Decision(
+                    allowed=False,
+                    reason_code=ReasonCode.ARG_POLICY_VIOLATION,
+                    detail=f"unexpected argument(s) rejected (additionalProperties=false): {extra_keys}",
+                    policy_digest=self._policy_digest,
+                    args_digest=args_digest,
+                )
         for arg_name, constraint in tool_constraints.items():
             if arg_name not in cleaned_args:
                 if constraint.required:
@@ -1091,3 +1321,111 @@ def verify_tools_list(
         removed=removed,
         modified=modified,
     )
+
+
+class DefinitionChangedError(ValueError):
+    """Fail-closed TOCTOU error raised when a tool's live definition diverges from its pin (BF-33)."""
+
+    def __init__(
+        self,
+        tool: str,
+        reason: str,
+        expected: str = "",
+        actual: str = "",
+    ) -> None:
+        self.tool = tool
+        self.reason = reason
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"DEFINITION_CHANGED tool={tool} reason={reason} "
+            f"expected={expected} actual={actual}"
+        )
+
+
+def definition_digest(tool: Mapping[str, Any]) -> str:
+    """Computes a canonical SHA-256 digest over `(name, description, inputSchema)` (BF-33)."""
+    if not isinstance(tool, Mapping):
+        raise ValueError("tool definition must be a mapping")
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError("tool definition missing non-empty 'name'")
+    payload = {
+        "name": name,
+        "description": tool.get("description", ""),
+        "inputSchema": tool.get("inputSchema", {}),
+    }
+    return sha256_canonical(payload)
+
+
+class ToolPinGuard:
+    """Fail-closed client-side TOCTOU pin guard (BF-33 reference fix).
+
+    Pins each tool's canonical `definition_digest` at session connect and
+    re-verifies against a fresh `tools/list` before every call. Any mismatch,
+    missing tool, or re-list failure raises `DefinitionChangedError`.
+    """
+
+    def __init__(self, pins: Mapping[str, str]) -> None:
+        self._pins: dict[str, str] = dict(pins)
+
+    @classmethod
+    def from_tools(cls, tools: list[Mapping[str, Any]]) -> ToolPinGuard:
+        if not isinstance(tools, (list, tuple)):
+            raise ValueError("tools must be a list of tool definitions")
+        pins: dict[str, str] = {}
+        for pos, entry in enumerate(tools):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"tools[{pos}] is not an object")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"tools[{pos}] missing non-empty 'name'")
+            if name in pins:
+                raise ValueError(f"duplicate tool name in pin list: {name!r}")
+            pins[name] = definition_digest(entry)
+        return cls(pins)
+
+    @property
+    def pinned_digests(self) -> dict[str, str]:
+        return dict(self._pins)
+
+    def verify_before_call(
+        self,
+        tool_name: str,
+        relist_fn: Callable[[], list[Mapping[str, Any]]],
+    ) -> str:
+        if tool_name not in self._pins:
+            raise DefinitionChangedError(tool_name, "tool_not_pinned")
+        expected = self._pins[tool_name]
+        try:
+            live_tools = relist_fn()
+            if not isinstance(live_tools, (list, tuple)):
+                raise ValueError("relist_fn did not return a list")
+            live_by_name: dict[str, str] = {}
+            for entry in live_tools:
+                if not isinstance(entry, Mapping):
+                    raise ValueError("non-object tool entry in live list")
+                nm = entry.get("name")
+                if not isinstance(nm, str) or not nm:
+                    raise ValueError("missing tool name in live list")
+                if nm in live_by_name:
+                    raise ValueError(f"duplicate live tool name: {nm!r}")
+                live_by_name[nm] = definition_digest(entry)
+        except DefinitionChangedError:
+            raise
+        except Exception as exc:
+            raise DefinitionChangedError(
+                tool_name, "relist_failed", expected=expected, actual=type(exc).__name__
+            ) from exc
+
+        if tool_name not in live_by_name:
+            raise DefinitionChangedError(
+                tool_name, "tool_removed", expected=expected, actual=""
+            )
+        actual = live_by_name[tool_name]
+        if actual != expected:
+            raise DefinitionChangedError(
+                tool_name, "definition_changed", expected=expected, actual=actual
+            )
+        return actual
+
