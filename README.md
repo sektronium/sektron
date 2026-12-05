@@ -20,7 +20,7 @@ sektronium/sektron (stable, minimal, SemVer-governed)
   └── tools/sektron-ctk       (Black-box verifier qualification runner, stdlib)
 ```
 
-## Components (`v0.1.3`)
+## Components (`v0.1.4`)
 
 | Component | Type & Deps | What it does | What it does NOT do |
 | :--- | :--- | :--- | :--- |
@@ -73,3 +73,9 @@ Apache-2.0 — see [`LICENSE`](LICENSE). Libraries are open-source and free to u
 * [`docs/TAXONOMY.md`](docs/TAXONOMY.md) — Public Boundary Failure Taxonomy `v1.2` (`31/31` verified classes `BF-01`–`BF-31`)
 * [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) — Structured 6-field security fix records (`SEK-2026-001`–`SEK-2026-009`)
 * [`docs/LIMITS.md`](docs/LIMITS.md) — Explicit scope and non-goals for every component
+## Documentation & Guides (`v0.1.4`)
+
+- **API Reference (`sektron-gate`):** [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) ? `GateEngine`, `Policy`, `ArgConstraint` (including nested `path`), `Decision.sanitized_args`, all 10 `ReasonCode` values, `approval_verifier`, `strict_args_tools`, and `ToolPinGuard`.
+- **End-to-End MCP Tutorial:** [`docs/TUTORIAL-MCP.md`](docs/TUTORIAL-MCP.md) + runnable example [`docs/examples/gated_client.py`](docs/examples/gated_client.py).
+- **Package Guides:** [`packages/sektron-gate/README.md`](packages/sektron-gate/README.md) (`pip install sektron-gate==0.1.4`) ? [`packages/sektron-ssrf/README.md`](packages/sektron-ssrf/README.md) (`cargo add sektron-ssrf@0.1.4` ? [docs.rs](https://docs.rs/sektron-ssrf/0.1.4/sektron_ssrf/)).
+- **Security & Boundaries:** [`docs/TAXONOMY.md`](docs/TAXONOMY.md) (`v1.3`) ? [`docs/LIMITS.md`](docs/LIMITS.md) ? [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md).

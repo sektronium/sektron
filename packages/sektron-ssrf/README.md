@@ -20,6 +20,39 @@ let cloudflare: IpAddr = "1.1.1.1".parse().unwrap();
 assert!(is_public(cloudflare));
 ```
 
+## Resolve → Classify (hostname path)
+
+`classify` takes a parsed `IpAddr`, not a hostname. For a hostname, resolve
+first, then classify **every** resolved address, and allow the connection only
+if all of them classify as public:
+
+```rust
+use std::net::ToSocketAddrs;
+use sektron_ssrf::is_public;
+
+fn host_is_public(host: &str, port: u16) -> std::io::Result<bool> {
+    let mut any = false;
+    for addr in (host, port).to_socket_addrs()? {
+        any = true;
+        if !is_public(addr.ip()) {
+            return Ok(false); // fail closed on the first non-public address
+        }
+    }
+    Ok(any) // no addresses resolved -> not public (fail closed)
+}
+```
+
+Rules for the stitching:
+
+* Resolve with the same resolver the connection will use, and classify the
+  exact socket address at connect time — not a hostname, not a cached answer.
+* Re-check on every redirect: a redirect to a new host is a new
+  resolve → classify.
+* A hostname that resolves to a mix of public and non-public addresses is
+  not public. One non-public answer vetoes the host.
+* Resolving alone does not close DNS-rebinding TOCTOU (see Honest Limits):
+  the address classified must be the address connected to.
+
 ## Covered Ranges
 
 * **IPv4:** `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`, `169.254.0.0/16` (link-local / cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24` (6to4 relay anycast), `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`.

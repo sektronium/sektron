@@ -4,6 +4,44 @@ All notable changes to `sektron` are documented in this file.
 This repository follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](https://keepachangelog.com/).
 Detailed per-finding security records (root cause, regression proof, and declared limits) live in [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) and map directly to [`docs/TAXONOMY.md`](docs/TAXONOMY.md).
 
+## `v0.1.4` — 2026-12-05
+
+Real-use suite of `v0.1.3` (`~/workspace/tools/naive_suite/RELATORIO-SUITE-USO-REAL.md`):
+1 FALHA, 3 LIMITES, 16 GAPS — 18 findings (`SUR-001`..`SUR-018`), all addressed
+below. Taxonomy stays **`v1.3`** — `SUR-001` is a candidate class (pending the
+full verification bar), not a verified class, so the class counter does not
+move. Smoke corpus unchanged (`24/24`, `sektron-ctk-v0.1.3-smoke`).
+
+### Added
+- **`Decision.sanitized_args` (`SUR-001`, FALHA Média):** every `Decision` now exposes the evaluated arguments minus the top-level reserved `_sektron_approval` key (`None` when arguments are not a `Mapping`). Integrations must forward `decision.sanitized_args`, never the original args — in `v0.1.3` the strip existed only inside the evaluation, so a caller following the docs sent the key to the server.
+- **Nested `ArgConstraint` paths (`SUR-002`, LIMITE Média):** `ArgConstraint(path="observations[].contents")` applies the constraint's other fields to each leaf at the path (`.` segments, `[]` iterates a list). Missing key in the path passes; wrong type during traversal is a violation.
+
+### Documentation
+- **Human-gate hook (`SUR-005`):** documented the `GateEngine(policy, approval_verifier=<callable>)` contract — verifier receives `(tool_name, args_digest, token)` and returns `bool`; no verifier + non-empty token → `HUMAN_GATE_INVALID` (fail-closed).
+- **Drift-blocking pattern (`SUR-006`):** documented the Grupo R pattern — re-list before the call + do not call on drift; detection alone does not block.
+- **`strict_args_tools` semantics (`SUR-007`):** documented that only arguments with a declared `ArgConstraint` for that tool are permitted (any other → `ARG_POLICY_VIOLATION`, `additionalProperties=false`).
+- **Drift-out field (`SUR-008`):** no product change — the product returns `modified` correctly; the frozen suite harness read a nonexistent `changed` attribute (harness-side, outside this repo).
+- **SSRF resolve→classify path (`SUR-009`):** `packages/sektron-ssrf/README.md` now shows the `getaddrinfo → IpAddr → classify` stitching with a fail-closed example.
+- **API Reference (`SUR-010`):** new `docs/API-REFERENCE.md` — complete public API: `GateEngine`, `Policy`, `ArgConstraint`, `Decision` (incl. `sanitized_args`), full `reason_codes` table, human-gate hook, drift check, `strict_args_tools`, nested paths, and the per-argument-type behavior table.
+- **Quickstart path (`SUR-011`):** the gate quickstart now uses the user's own home directory (`Path.home()`), not `/workspace/report.txt`.
+- **After `allowed` (`SUR-012`):** the PyPI README now states that the protected call is manual — evaluate, then forward `decision.sanitized_args`.
+- **Install command (`SUR-013`):** the PyPI page now shows `pip install sektron-gate`.
+- **Python ≥3.10 (`SUR-014`):** minimum version now stated on the PyPI page.
+- **Installed-package verification (`SUR-015`):** the PyPI README now has a "Verification via the installed package" section using only the installed package, no repo clone.
+- **Rust component on PyPI (`SUR-016`):** the PyPI page now has a `sektron-ssrf` section explaining the companion crate.
+- **`reason_codes` table (`SUR-017`):** short table on the PyPI page with a link to the full table in the API Reference.
+- **docs.rs link (`SUR-018`):** the PyPI page now links to `docs.rs/sektron-ssrf`.
+- **Prefix-primitive limit (`SUR-003`) and concurrency/timeout (`SUR-004`):** documented as limits in `docs/LIMITS.md` — the prefix primitive cannot express "only public hosts" (gate decides on the URL string, never the resolved host; `sektron-ssrf` is the companion for the resolved host; the gate performs no DNS resolution) and a slow downstream response blocks the whole task for its full duration (measured 20.17 s, 0 duplicated calls).
+
+### Alignment & Tooling
+- Aligned version `0.1.4` across all five version surfaces (`Cargo.toml`, `pyproject.toml`, `run_ctk.py`, `sektron_mcp.py` `clientInfo`, `README.md`) and replaced the executable acceptance check with `scripts/check_v014.py` (removed `scripts/check_v013.py`; nothing referenced it except the historical `v0.1.3` changelog line).
+
+### Deliberadamente não alterado
+- **Code of `SUR-003`/`SUR-004`:** both are documented limits, not fixes — no code change in this release (prefix primitive and sync integration pattern unchanged; async/timeout is a `v0.2.0` candidate).
+- **`OBS-B1` (canonicalization):** the round-1 vs. family-B disagreement on `..` paths is still unresolved and pending a directed probe (same policy, same paths, both arrangements) before any conclusion or code change.
+- **Cold `npx`:** out of scope for this release.
+- **Taxonomy `v1.3` and the `24/24` smoke corpus:** unchanged by this release.
+
 ## `v0.1.3` — 2026-12-05
 
 ### Security & Hardening

@@ -657,6 +657,57 @@ def _prefix_matches(value: str, prefix: str) -> bool:
     return value.startswith(prefix)
 
 
+def _parse_constraint_path(path: str) -> tuple[tuple[str, bool], ...]:
+    """Parses and validates an ArgConstraint `path` (e.g. 'observations[].contents')."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("path must be a non-empty str")
+    if path.startswith(".") or path.endswith(".") or ".." in path:
+        raise ValueError(f"invalid path syntax: {path!r}")
+    segments: list[tuple[str, bool]] = []
+    for raw_seg in path.split("."):
+        if not raw_seg:
+            raise ValueError(f"empty segment in path: {path!r}")
+        if raw_seg.endswith("[]"):
+            key = raw_seg[:-2]
+            if "[" in key or "]" in key:
+                raise ValueError(f"invalid bracket syntax in path segment: {raw_seg!r}")
+            segments.append((key, True))
+        else:
+            if "[" in raw_seg or "]" in raw_seg:
+                raise ValueError(f"invalid bracket syntax in path segment: {raw_seg!r}")
+            segments.append((raw_seg, False))
+    return tuple(segments)
+
+
+def _extract_path_leaves(value: Any, path: str) -> tuple[list[Any], str | None]:
+    """Traverses `value` along `path`, returning `(leaves, error)`.
+
+    Missing keys pass (branch skipped); intermediate type mismatches fail closed.
+    """
+    segments = _parse_constraint_path(path)
+    current: list[Any] = [value]
+    for key, is_list in segments:
+        nxt: list[Any] = []
+        for item in current:
+            target = item
+            if key:
+                if not isinstance(target, Mapping):
+                    return [], f"path {path!r}: expected object before {key!r}, got {type(target).__name__}"
+                if key not in target:
+                    continue
+                target = target[key]
+            if is_list:
+                if not isinstance(target, list):
+                    return [], f"path {path!r}: expected list at {key + '[]'!r}, got {type(target).__name__}"
+                nxt.extend(target)
+            else:
+                nxt.append(target)
+        current = nxt
+        if not current:
+            return [], None
+    return current, None
+
+
 @dataclass(frozen=True)
 class ArgConstraint:
     """Deterministic structural constraint on a single tool argument."""
@@ -675,10 +726,13 @@ class ArgConstraint:
     value_types: tuple[str, ...] | None = None
     regex_patterns: tuple[str, ...] | None = None
     required: bool = False
+    path: str | None = None
 
     def __post_init__(self) -> None:
         """Fail fast at construction: invalid types or dangerous regex
         shapes raise ValueError here, never at decision time."""
+        if self.path is not None:
+            _parse_constraint_path(self.path)
         if self.allowed_values is not None:
             for item in self.allowed_values:
                 try:
@@ -729,6 +783,18 @@ class ArgConstraint:
 
     def validate(self, value: Any) -> str | None:
         """Returns `None` if valid, otherwise a concise reason string."""
+        if self.path is not None:
+            leaves, err = _extract_path_leaves(value, self.path)
+            if err is not None:
+                return err
+            for leaf in leaves:
+                leaf_err = self._validate_leaf(leaf)
+                if leaf_err is not None:
+                    return f"path {self.path!r}: {leaf_err}"
+            return None
+        return self._validate_leaf(value)
+
+    def _validate_leaf(self, value: Any) -> str | None:
         if self.value_types is not None:
             if not any(_matches_json_type(value, t) for t in self.value_types):
                 return f"value type {type(value).__name__} not in allowed value_types {list(self.value_types)}"
@@ -800,6 +866,8 @@ class ArgConstraint:
 
     def compose(self, other: ArgConstraint) -> ArgConstraint:
         """Monotone meet: every value accepted by the result is accepted by BOTH."""
+        if self.path != other.path:
+            raise ValueError(f"cannot compose ArgConstraints with different paths: {self.path!r} vs {other.path!r}")
         if self.value_types is None:
             vtypes = other.value_types
         elif other.value_types is None:
@@ -873,6 +941,7 @@ class ArgConstraint:
             value_types=vtypes,
             regex_patterns=pats,
             required=self.required or other.required,
+            path=self.path,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -905,6 +974,8 @@ class ArgConstraint:
             out["regex_patterns"] = list(self.regex_patterns)
         if self.required:
             out["required"] = True
+        if self.path is not None:
+            out["path"] = self.path
         return out
 
     @classmethod
@@ -921,6 +992,8 @@ class ArgConstraint:
                     raise ValueError(f"{key} must be a list of str")
         if "required" in data and not isinstance(data["required"], bool):
             raise ValueError("required must be bool")
+        if "path" in data and data["path"] is not None and not isinstance(data["path"], str):
+            raise ValueError("path must be str")
         return cls(
             allowed_values=tuple(data["allowed_values"]) if "allowed_values" in data else None,
             allowed_prefixes=tuple(data["allowed_prefixes"]) if "allowed_prefixes" in data else None,
@@ -936,6 +1009,7 @@ class ArgConstraint:
             value_types=tuple(data["value_types"]) if "value_types" in data else None,
             regex_patterns=tuple(data["regex_patterns"]) if "regex_patterns" in data else None,
             required=bool(data.get("required", False)),
+            path=data.get("path"),
         )
 
 
@@ -1058,6 +1132,7 @@ class Decision:
     detail: str
     policy_digest: str
     args_digest: str
+    sanitized_args: dict[str, Any] | None = None
 
 
 def make_hmac_approval_token(secret: bytes, tool_name: str, canonical_args_digest: str) -> str:
@@ -1086,6 +1161,12 @@ class GateEngine:
         *,
         approval_token: str | None = None,
     ) -> Decision:
+        cleaned_args: dict[str, Any] | None = (
+            {k: v for k, v in arguments.items() if k != APPROVAL_SMUGGLE_KEY}
+            if isinstance(arguments, Mapping)
+            else None
+        )
+
         # Stage 1: deny_all kill-switch
         if self.policy.deny_all:
             return Decision(
@@ -1094,6 +1175,7 @@ class GateEngine:
                 detail="policy deny_all is active",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
 
         # Stage 2: denylist
@@ -1104,6 +1186,7 @@ class GateEngine:
                 detail="tool_name must be a non-empty string",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
         if tool_name in self.policy.denylist:
             return Decision(
@@ -1112,6 +1195,7 @@ class GateEngine:
                 detail=f"tool {tool_name!r} is explicitly denylisted",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
 
         # Stage 3: allowlist (fail-closed if empty or absent)
@@ -1122,6 +1206,7 @@ class GateEngine:
                 detail=f"tool {tool_name!r} is not in allowlist",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
 
         # Stage 4: canonicalization, payload cap, and approval-key smuggling strip
@@ -1132,8 +1217,9 @@ class GateEngine:
                 detail="arguments must be a JSON object mapping",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
-        cleaned_args = {k: v for k, v in arguments.items() if k != APPROVAL_SMUGGLE_KEY}
+        assert cleaned_args is not None
         try:
             canon = canonical_json(cleaned_args)
         except CanonicalizationError as exc:
@@ -1143,6 +1229,7 @@ class GateEngine:
                 detail=f"canonicalization failed: {exc}",
                 policy_digest=self._policy_digest,
                 args_digest="",
+                sanitized_args=cleaned_args,
             )
         raw_bytes = canon.encode("utf-8")
         args_digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
@@ -1153,6 +1240,7 @@ class GateEngine:
                 detail=f"canonical args size {len(raw_bytes)} > limit {self.policy.max_payload_bytes}",
                 policy_digest=self._policy_digest,
                 args_digest=args_digest,
+                sanitized_args=cleaned_args,
             )
 
         # Stage 5a: per-argument constraints (+ additionalProperties=false when in strict_args_tools)
@@ -1166,6 +1254,7 @@ class GateEngine:
                     detail=f"unexpected argument(s) rejected (additionalProperties=false): {extra_keys}",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
         for arg_name, constraint in tool_constraints.items():
             if arg_name not in cleaned_args:
@@ -1176,6 +1265,7 @@ class GateEngine:
                         detail=f"required argument {arg_name!r} missing",
                         policy_digest=self._policy_digest,
                         args_digest=args_digest,
+                        sanitized_args=cleaned_args,
                     )
                 continue
             err = constraint.validate(cleaned_args[arg_name])
@@ -1186,6 +1276,7 @@ class GateEngine:
                     detail=f"argument {arg_name!r}: {err}",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
 
         # Stage 5b: human gate (never trusts smuggled keys inside `arguments`)
@@ -1197,6 +1288,7 @@ class GateEngine:
                     detail=f"tool {tool_name!r} requires explicit out-of-band human approval",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
             if not isinstance(approval_token, str):
                 return Decision(
@@ -1205,6 +1297,7 @@ class GateEngine:
                     detail=f"approval_token must be str, got {type(approval_token).__name__}",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
             if self._approval_verifier is None:
                 return Decision(
@@ -1213,6 +1306,7 @@ class GateEngine:
                     detail="human_gate tool has no approval_verifier configured (fail-closed)",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
             try:
                 verified = bool(self._approval_verifier(tool_name, args_digest, approval_token))
@@ -1223,6 +1317,7 @@ class GateEngine:
                     detail=f"approval_verifier raised {type(exc).__name__} (fail-closed)",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
             if not verified:
                 return Decision(
@@ -1231,6 +1326,7 @@ class GateEngine:
                     detail="human approval token did not verify for (tool_name, args_digest)",
                     policy_digest=self._policy_digest,
                     args_digest=args_digest,
+                    sanitized_args=cleaned_args,
                 )
 
         return Decision(
@@ -1239,6 +1335,7 @@ class GateEngine:
             detail="all 5 policy stages satisfied",
             policy_digest=self._policy_digest,
             args_digest=args_digest,
+            sanitized_args=cleaned_args,
         )
 
 

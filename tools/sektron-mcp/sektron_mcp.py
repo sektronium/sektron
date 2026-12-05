@@ -144,7 +144,7 @@ class McpProc:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "sektron-mcp", "version": "0.1.3"},
+                "clientInfo": {"name": "sektron-mcp", "version": "0.1.4"},
             },
         )
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
