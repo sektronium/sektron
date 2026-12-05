@@ -24,7 +24,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 
 # Tool version, used as the SARIF driver version. Bump with the release.
-TOOL_VERSION = "0.1.4"
+TOOL_VERSION = "0.1.5"
 
 # An adapter verdict is ~200 bytes of JSON. Anything larger is junk or an
 # attempt to exhaust the runner's memory: capture_output=True used to hold
@@ -186,13 +186,45 @@ def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _md_escape(val: Any) -> str:
+    """Escapes untrusted text for Markdown tables/lines (strips C0/C1 controls, HTML, pipes)."""
+    s = str(val).replace("\r", " ").replace("\n", " ")
+    s = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in s)
+    return (
+        s.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+
+
+def _md_code(val: Any) -> str:
+    """Formats untrusted text safely inside a Markdown inline code span."""
+    s = str(val).replace("\r", " ").replace("\n", " ")
+    s = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in s)
+    s = s.replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
+    return f"`{s}`"
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        obj[k] = v
+    return obj
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
     lines = [
-        f"# sektron-ctk Qualification Report — {report['client']}",
+        f"# sektron-ctk Qualification Report — {_md_escape(report['client'])}",
         "",
-        f"* **Date:** {report['date']}",
-        f"* **Corpus:** `{report['corpus_version']}` ({s['total']} vectors: {s['expected_pass']} PASS, {s['expected_reject']} REJECT)",
+        f"* **Date:** {_md_escape(report['date'])}",
+        f"* **Corpus:** {_md_code(report['corpus_version'])} ({s['total']} vectors: {s['expected_pass']} PASS, {s['expected_reject']} REJECT)",
         f"* **Status:** **{'CONFORMANT' if s['conformant'] else 'NON-CONFORMANT'}**",
         f"* **Exact concordance:** `{s['matched']}/{s['total']}`",
         f"* **Dangerous undetected failures:** `{s['dangerous_undetected']}/{s['expected_reject']}`",
@@ -208,13 +240,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     ]
     for r in report["vectors"]:
         lines.append(
-            f"| {r['id']} | {r['family']} | {r['failure_mode']} | `{r['expected']}` | `{r['got']}` | `{r['outcome']}` |"
+            f"| {_md_escape(r['id'])} | {_md_escape(r['family'])} | {_md_escape(r['failure_mode'])} | "
+            f"{_md_code(r['expected'])} | {_md_code(r['got'])} | {_md_code(r['outcome'])} |"
         )
     lines.extend(
         [
             "",
             "## Honest Limits",
-            f"This report qualifies the tested verifier strictly against the {s['total']} frozen vectors in `{report['corpus_version']}` on {report['date']}. It is not an ISO 27001, SOC 2, or DORA certification.",
+            f"This report qualifies the tested verifier strictly against the {s['total']} frozen vectors in {_md_code(report['corpus_version'])} on {_md_escape(report['date'])}. It is not an ISO 27001, SOC 2, or DORA certification.",
             "",
         ]
     )
@@ -237,13 +270,16 @@ def main() -> None:
     vdir = Path(args.vectors_dir)
     vdir_resolved = vdir.resolve()
     try:
-        manifest = json.loads((vdir / "expected_verdicts.json").read_text(encoding="utf-8"))
+        manifest = json.loads(
+            (vdir / "expected_verdicts.json").read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+        )
     except FileNotFoundError:
         sys.exit(
             f"[sektron-ctk] FATAL: vectors dir not found or missing "
             f"expected_verdicts.json: {vdir}"
         )
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         sys.exit(f"[sektron-ctk] FATAL: expected_verdicts.json is not valid JSON: {exc}")
     except RecursionError as exc:
         sys.exit(f"[sektron-ctk] FATAL: expected_verdicts.json exceeds maximum nesting depth: {exc}")

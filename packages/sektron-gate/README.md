@@ -46,8 +46,8 @@ result = call_tool("read_file", decision.sanitized_args)
   call the tool — the `detail` field tells you why.
 * For the full contract — every `reason_code`, the human-gate hook, drift
   checks, nested argument paths, and the complete `ArgConstraint` behavior
-  table — see the [API Reference](https://github.com/sektronium/sektron/blob/v0.1.4/docs/API-REFERENCE.md).
-  For a worked MCP walkthrough, see the [MCP tutorial](https://github.com/sektronium/sektron/blob/v0.1.4/docs/TUTORIAL-MCP.md).
+  table — see the [API Reference](https://github.com/sektronium/sektron/blob/v0.1.5/docs/API-REFERENCE.md).
+  For a worked MCP walkthrough, see the [MCP tutorial](https://github.com/sektronium/sektron/blob/v0.1.5/docs/TUTORIAL-MCP.md).
 
 ## 5-Stage Evaluation Pipeline (Fail-Closed)
 1. `deny_all` kill-switch
@@ -69,7 +69,7 @@ result = call_tool("read_file", decision.sanitized_args)
 | `HUMAN_GATE_REQUIRED` / `HUMAN_GATE_INVALID` | Human approval missing / token did not verify (fail-closed). |
 | `TOOL_SHADOWING_DETECTED` | Drift check found added/removed/modified tools (see API Reference §8). |
 
-Full table with the producing stage and what to do for each code: [API Reference §4](https://github.com/sektronium/sektron/blob/v0.1.4/docs/API-REFERENCE.md#4-reasoncode--complete-table).
+Full table with the producing stage and what to do for each code: [API Reference §4](https://github.com/sektronium/sektron/blob/v0.1.5/docs/API-REFERENCE.md#4-reasoncode--complete-table).
 
 ## Companion Rust component: `sektron-ssrf`
 
@@ -84,7 +84,7 @@ documentation). Use the two together: the gate constrains the URL string, and
 
 * Crate: <https://crates.io/crates/sektron-ssrf>
 * API docs: <https://docs.rs/sektron-ssrf>
-* Source and the resolve → classify walkthrough: [`packages/sektron-ssrf`](https://github.com/sektronium/sektron/tree/v0.1.4/packages/sektron-ssrf)
+* Source and the resolve → classify walkthrough: [`packages/sektron-ssrf`](https://github.com/sektronium/sektron/tree/v0.1.5/packages/sektron-ssrf)
 
 ## Verification via the installed package (no repo clone needed)
 
@@ -107,7 +107,7 @@ EOF
 
 That is the whole check: install, import, evaluate. Nothing here needs a
 clone of the repository. Full repository verification (all 6 gates) is
-`bash run.sh` from a clone — see the [repo README](https://github.com/sektronium/sektron/blob/v0.1.4/README.md).
+`bash run.sh` from a clone — see the [repo README](https://github.com/sektronium/sektron/blob/v0.1.5/README.md).
 
 ## Honest Limits
 Evaluates structural contracts and parameter constraints only. Does not perform semantic prompt-injection detection or inspect what a downstream tool does once permitted. Does not resolve DNS, classify hosts, or call the tool for you — forwarding is the integrator's job, and a denied call must never be forwarded.

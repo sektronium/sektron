@@ -1,17 +1,19 @@
-# `sektron-gate` — API Reference (`v0.1.4`)
+# `sektron-gate` — API Reference (`v0.1.5`)
 
 Public API of the `sektron-gate` Python package (zero-dependency, stdlib only,
 Python ≥ 3.10). This reference documents the behavior the code actually has:
 every claim below is traceable to `packages/sektron-gate/src/sektron_gate/policy.py`
-and its test suite (`packages/sektron-gate/tests/test_gate.py`, 18 tests).
+and its test suite (`packages/sektron-gate/tests/`, 34 tests across `test_gate.py`, `test_sur001.py`, `test_sur002.py`, and `test_v015_edges.py`).
 
-> **Version note — `v0.1.4` vs `v0.1.3`.** Two additions, both from the
-> real-use suite (`SUR-001`, `SUR-002`):
-> `Decision.sanitized_args` (new field) and `ArgConstraint(path=...)` (new
-> field). Everything else in this reference is unchanged `v0.1.3` behavior.
-> The Boundary Failure Taxonomy stays at **`v1.3`** — `SUR-001` is a
-> *candidate* class (pending the full verification bar), not a verified class,
-> so the class counter does not move.
+> **Version note — `v0.1.5` vs `v0.1.4`.** `v0.1.5` (`SEK-2026-015`) adds
+> opt-in `ArgConstraint.path_required`, multi-dimensional bracket paths
+> (`matrix[][].v`), deep-copy isolation on `Decision.sanitized_args`, strict
+> unknown-key rejection in `Policy.from_json`/`ArgConstraint.from_dict`,
+> positive `max_payload_bytes`, `frozenset` coercion in `Policy.__post_init__`,
+> fail-fast `min_items`/`max_items` vs `value_types`, RFC 8785 `-0.0` → `0.0`
+> canonicalization, and `\` → `/` normalization in `allowed_prefixes`.
+> Prior `v0.1.4` additions (`Decision.sanitized_args` / `SUR-001` and
+> `ArgConstraint.path` / `SUR-002`) remain intact; Taxonomy stays at **`v1.3`**.
 
 Install: `pip install sektron-gate`. Import: `from sektron_gate import ...`.
 
@@ -203,6 +205,7 @@ class ArgConstraint:
     regex_patterns: tuple[str, ...] | None = None
     required: bool = False
     path: str | None = None  # NEW in v0.1.4 (SUR-002) — see §6.2
+    path_required: bool = False  # NEW in v0.1.5 (SEK-2026-015) — see §6.2
 ```
 
 `validate(value) -> str | None` returns `None` when valid, otherwise a short
@@ -219,14 +222,15 @@ invalid types, non-finite numeric bounds, negative count bounds, invalid
 | `value_types` | any | Only JSON Schema names: `string`, `integer`, `number`, `boolean`, `array`, `object`, `null`. Anything else — including `"str"` — raises `ValueError` at construction. `integer` excludes `bool`; `number` excludes `bool` and non-finite floats; `array` means `list`; `object` means `dict`; `null` means `None`. |
 | `regex_patterns` | `str` | **Full match** (`fullmatch`), not search: the pattern must match the whole value. Non-string value → violation (`"regex_patterns requires string"`). Input longer than 4096 chars → violation. Invalid regex, nested quantifier, backreference, overlapping adjacent loops, or overlapping alternation inside an iterated group → `ValueError` at construction (static ReDoS screen; `re` holds the GIL, so no thread timeout can bound a backtrack — the pattern itself is refused). |
 | `min_length` / `max_length` | `str` | **Requires a string**: any non-string value → violation (`"length bound requires string"`). So `max_length` on a list denies *everything*, including short lists. Bounds must be non-negative `int` at construction (`bool` rejected). |
-| `min_items` / `max_items` | `list` | **Requires a list**: any non-list value → violation (`"items bound requires list"`). |
+| `min_items` / `max_items` | `list` | **Requires a list**: any non-list value → violation (`"items bound requires list"`). Fails fast (`ValueError`) at construction if `value_types` is set and excludes `"array"` (`v0.1.5`). |
 | `min_value` / `max_value` | number | **Inclusive** bounds. `bool` is rejected (`"numeric bound requires int or float"`); non-finite floats are rejected (`"non-finite float rejected"`). Bounds must be finite `int`/`float` at construction (`bool` rejected). |
 | `exclusive_min` / `exclusive_max` | number | **Exclusive** bounds (`value <= exclusive_min` / `value >= exclusive_max` violates). Same type/finiteness rules as `min_value`/`max_value`. |
 | `allowed_values` | any | Strict type **and** value equality: `1`, `1.0`, and `True` are three different values. Every listed value must be canonicalizable at construction (NaN/Infinity/lone surrogates → `ValueError`). |
-| `allowed_prefixes` | `str` | Non-string value → violation. Filesystem-like prefixes (contain `/` or `\`, no `://`) are resolved first — `..` segments and symlinks are resolved before the containment check, so `sandbox/../outside.txt` and a symlink escaping the prefix are denied. URL prefixes (`://` present) are a plain `startswith` on the raw string. A NUL byte in value or prefix never matches. |
+| `allowed_prefixes` | `str` | Non-string value → violation. Filesystem-like prefixes (contain `/` or `\`, no `://`) normalize `\` → `/` (`v0.1.5`) and resolve `..` segments and symlinks before checking containment, so `sandbox/../outside.txt`, `/safe/..\..\etc\passwd`, and escaping symlinks are denied. URL prefixes (`://` present) are a plain `startswith` on the raw string. A NUL byte in value or prefix never matches. |
 | `allowed_suffixes` | `str` | Non-string value → violation. Plain `endswith` on the raw string (no path resolution). |
 | `required` | (presence) | `True` + argument absent → `ARG_POLICY_VIOLATION` (`"required argument ... missing"`). Applies to the argument itself, not to nested keys (see §6.2). |
-| `path` | (see §6.2) | NEW in `v0.1.4`. When set, the other fields apply to each leaf at that path instead of to the argument value itself. |
+| `path` | (see §6.2) | NEW in `v0.1.4` (multi-dimensional `[][]` added in `v0.1.5`). When set, the other fields apply to each leaf at that path instead of to the argument value itself. |
+| `path_required` | (see §6.2) | NEW in `v0.1.5`. When `True` (requires `path` to be set), a missing key or empty list yielding zero leaves fails closed with `ARG_POLICY_VIOLATION` instead of passing. Defaults to `False`. |
 
 ### 6.2 Nested paths — `path="observations[].contents"` (NEW in `v0.1.4`, SUR-002)
 
@@ -241,13 +245,16 @@ ArgConstraint(path="observations[].contents", regex_patterns=(r"^Atlas.*",))
 ```
 
 * **Syntax:** segments separated by `.`; a segment ending in `[]` iterates a
-  list. `observations[].contents` means: take the `observations` field (a
-  list), and for each element take its `contents` field; the constraint's
-  other fields apply to **each leaf** found there.
-* **Missing key in the path → passes.** If `observations` is absent, or an
-  element has no `contents`, there is no leaf to check and the constraint
-  passes. (This is also why `required` does not apply to nested keys —
-  `required` governs the argument itself.)
+  list, and stacked brackets (`[][]`) iterate nested lists (e.g.
+  `matrix[][].v`, added in `v0.1.5`). `observations[].contents` means: take
+  the `observations` field (a list), and for each element take its `contents`
+  field; the constraint's other fields apply to **each leaf** found there.
+* **Missing key or empty list in the path → passes by default (`path_required=False`).**
+  If `observations` is absent, empty, or an element has no `contents`, there
+  is no leaf to check and the constraint passes unless `path_required=True`
+  is set (`v0.1.5`), in which case zero extracted leaves fail closed with
+  `ARG_POLICY_VIOLATION`. (`required` continues to govern the top-level
+  argument itself.)
 * **Wrong type during traversal → violation.** If `observations` is not a
   list, or an element is not a mapping, the traversal fails and the decision
   is `ARG_POLICY_VIOLATION`.
@@ -256,8 +263,9 @@ ArgConstraint(path="observations[].contents", regex_patterns=(r"^Atlas.*",))
 * **With `path` unset (`None`, the default)** the constraint applies to the
   argument value itself, exactly as in `v0.1.3`.
 
-> `path` is a constructor field of `ArgConstraint` (`ArgConstraint(path=...)`)
-> and participates in `to_dict()` / `from_dict()` like the other fields.
+> Both `path` and `path_required` are constructor fields of `ArgConstraint`
+> and participate in `to_dict()` / `from_dict()` and `Policy.compose()`
+> (`path_required` OR-tightens under composition).
 
 ### 6.3 `strict_args_tools` (SUR-007)
 

@@ -361,5 +361,40 @@ class TestSektronMcpHarness(unittest.TestCase):
         self.assertIn("truncated at depth 64", md)
         self.assertIn("Gate schema coverage: 1/2", md)
 
+    def test_v015_m2_markdown_blocks_html_c1_and_escaped_pipe_bypass(self) -> None:
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import sektron_mcp
+
+        md = sektron_mcp.render_markdown(
+            [
+                {
+                    "name": "evil\x1b[31m\x9b31m\\|pipe\r\n# h1<script>x</script>[link](https://x)",
+                    "server_version": "1.0\x7f\x9b2J",
+                    "tools": 1,
+                    "pin": "ok",
+                    "list_match": True,
+                    "probes": [
+                        {
+                            "label": "p\\|1<img src=x>",
+                            "verdict": "DENIED\\|bypass\x9b",
+                            "expect": "DENIED",
+                            "secs": 0.01,
+                            "changed": False,
+                        }
+                    ],
+                    "errors": ["err <script>alert(1)</script>"],
+                    "schema_keywords": ["type"],
+                    "schema_keywords_truncated": False,
+                    "schema_coverage": {"expressible": 1, "gaps": 0, "total": 1, "gap_keywords": []},
+                }
+            ]
+        )
+        for forbidden in ("\x1b", "\x9b", "\x7f", "\r", "<script>", "<img", "\n# h1"):
+            self.assertNotIn(forbidden, md)
+        self.assertIn("&lt;script&gt;", md)
+        self.assertIn(r"\\\|pipe", md)
+
 if __name__ == "__main__":
     unittest.main()

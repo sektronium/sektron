@@ -22,37 +22,37 @@ def _validate_str(value: str) -> None:
         raise CanonicalizationError("string contains lone surrogate code point(s)")
 
 
-def _validate_json_value(value: Any, *, depth: int = 0, max_depth: int = 32) -> None:
+def _normalize_json_value(value: Any, *, depth: int = 0, max_depth: int = 32) -> Any:
     if depth > max_depth:
         raise CanonicalizationError(f"maximum nesting depth ({max_depth}) exceeded")
     if value is None or isinstance(value, (bool, int)):
-        return
+        return value
     if isinstance(value, str):
         _validate_str(value)
-        return
+        return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise CanonicalizationError("non-finite float (NaN/Infinity) rejected fail-closed")
-        return
+        # Normalize -0.0 to 0.0 (RFC 8785 / JCS) so digests never diverge on signed zero.
+        return 0.0 if value == 0.0 else value
     if isinstance(value, (list, tuple)):
-        for item in value:
-            _validate_json_value(item, depth=depth + 1, max_depth=max_depth)
-        return
+        return [_normalize_json_value(item, depth=depth + 1, max_depth=max_depth) for item in value]
     if isinstance(value, dict):
+        out: dict[str, Any] = {}
         for k, v in value.items():
             if not isinstance(k, str):
                 raise CanonicalizationError(f"object keys must be strings, got {type(k).__name__}")
             _validate_str(k)
-            _validate_json_value(v, depth=depth + 1, max_depth=max_depth)
-        return
+            out[k] = _normalize_json_value(v, depth=depth + 1, max_depth=max_depth)
+        return out
     raise CanonicalizationError(f"unsupported JSON type: {type(value).__name__}")
 
 
 def canonical_json(value: Any, *, max_depth: int = 32) -> str:
     """Serializes `value` into deterministic compact UTF-8 JSON with sorted keys."""
-    _validate_json_value(value, depth=0, max_depth=max_depth)
+    normalized = _normalize_json_value(value, depth=0, max_depth=max_depth)
     return json.dumps(
-        value,
+        normalized,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

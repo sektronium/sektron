@@ -20,7 +20,7 @@ sektronium/sektron (stable, minimal, SemVer-governed)
   └── tools/sektron-ctk       (Black-box verifier qualification runner, stdlib)
 ```
 
-## Components (`v0.1.4`)
+## Components (`v0.1.5`)
 
 | Component | Type & Deps | What it does | What it does NOT do |
 | :--- | :--- | :--- | :--- |
@@ -49,7 +49,7 @@ PYTHONPATH=packages/sektron-gate/src python3 -m unittest discover -s packages/se
 # 3. MCP adversarial harness self-tests (offline fake stdio server)
 python3 -m unittest discover -s tools/sektron-mcp/tests -v
 
-# 4. CTK qualification runner (19/19 smoke corpus + mandatory negative control)
+# 4. CTK qualification runner (24/24 smoke corpus + mandatory negative control)
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/reference_adapter.py {bundle}"
 python3 tools/sektron-ctk/run_ctk.py --partner-cmd "python3 tools/sektron-ctk/bad_adapter_example.py {bundle}" # expected to FAIL
 
@@ -70,12 +70,12 @@ python3 scripts/verify_traceability.py
 Apache-2.0 — see [`LICENSE`](LICENSE). Libraries are open-source and free to use; adversarial MCP assessments and custom vendor qualification engagements are available on request.
 
 ## Security Taxonomy & Fix Ledger
-* [`docs/TAXONOMY.md`](docs/TAXONOMY.md) — Public Boundary Failure Taxonomy `v1.2` (`31/31` verified classes `BF-01`–`BF-31`)
-* [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) — Structured 6-field security fix records (`SEK-2026-001`–`SEK-2026-009`)
+* [`docs/TAXONOMY.md`](docs/TAXONOMY.md) — Public Boundary Failure Taxonomy `v1.3` (`36` classes `BF-01`–`BF-36`: `32` verified, `3` partial, `1` candidate)
+* [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) — Structured 6-field security fix records (`SEK-2026-001`–`SEK-2026-015`)
 * [`docs/LIMITS.md`](docs/LIMITS.md) — Explicit scope and non-goals for every component
-## Documentation & Guides (`v0.1.4`)
+## Documentation & Guides (`v0.1.5`)
 
-- **API Reference (`sektron-gate`):** [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) ? `GateEngine`, `Policy`, `ArgConstraint` (including nested `path`), `Decision.sanitized_args`, all 10 `ReasonCode` values, `approval_verifier`, `strict_args_tools`, and `ToolPinGuard`.
+- **API Reference (`sektron-gate`):** [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) — `GateEngine`, `Policy`, `ArgConstraint` (including nested `path` and `path_required`), `Decision.sanitized_args`, all 10 `ReasonCode` values, `approval_verifier`, `strict_args_tools`, and `ToolPinGuard`.
 - **End-to-End MCP Tutorial:** [`docs/TUTORIAL-MCP.md`](docs/TUTORIAL-MCP.md) + runnable example [`docs/examples/gated_client.py`](docs/examples/gated_client.py).
-- **Package Guides:** [`packages/sektron-gate/README.md`](packages/sektron-gate/README.md) (`pip install sektron-gate==0.1.4`) ? [`packages/sektron-ssrf/README.md`](packages/sektron-ssrf/README.md) (`cargo add sektron-ssrf@0.1.4` ? [docs.rs](https://docs.rs/sektron-ssrf/0.1.4/sektron_ssrf/)).
-- **Security & Boundaries:** [`docs/TAXONOMY.md`](docs/TAXONOMY.md) (`v1.3`) ? [`docs/LIMITS.md`](docs/LIMITS.md) ? [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md).
+- **Package Guides:** [`packages/sektron-gate/README.md`](packages/sektron-gate/README.md) (`pip install sektron-gate==0.1.5`) · [`packages/sektron-ssrf/README.md`](packages/sektron-ssrf/README.md) (`cargo add sektron-ssrf@0.1.5` · [docs.rs](https://docs.rs/sektron-ssrf/0.1.5/sektron_ssrf/)).
+- **Security & Boundaries:** [`docs/TAXONOMY.md`](docs/TAXONOMY.md) (`v1.3`) · [`docs/LIMITS.md`](docs/LIMITS.md) · [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md).

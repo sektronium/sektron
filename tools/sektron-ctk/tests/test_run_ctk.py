@@ -287,5 +287,65 @@ class TestRunCtk(unittest.TestCase):
             errs = reference_adapter.verify_bundle(dup)
             self.assertTrue(any("duplicate_key" in e for e in errs))
 
+    def test_v015_c5_duplicate_keys_in_manifest_rejected_and_c6_markdown_sanitized(self) -> None:
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        ctk_dir = Path(__file__).resolve().parent.parent
+        ctk_script = ctk_dir / "run_ctk.py"
+        ref_adapter = ctk_dir / "reference_adapter.py"
+        vectors_dir = ctk_dir / "vectors"
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            d_dup = base / "dup"
+            shutil.copytree(vectors_dir, d_dup)
+            ev = d_dup / "expected_verdicts.json"
+            raw = ev.read_text(encoding="utf-8").strip()
+            ev.write_text(raw[:-1] + ', "corpus_version": "forged"}', encoding="utf-8")
+            r_dup = subprocess.run(
+                [
+                    sys.executable,
+                    str(ctk_script),
+                    "--partner-cmd",
+                    f"{sys.executable} {ref_adapter} {{bundle}}",
+                    "--vectors-dir",
+                    str(d_dup),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(r_dup.returncode, 0)
+            self.assertIn("duplicate JSON key", r_dup.stderr)
+
+            md_out = base / "report.md"
+            r_md = subprocess.run(
+                [
+                    sys.executable,
+                    str(ctk_script),
+                    "--partner-cmd",
+                    f"{sys.executable} {ref_adapter} {{bundle}}",
+                    "--vectors-dir",
+                    str(vectors_dir),
+                    "--client",
+                    "evil\x1b[31m\x9b31m\\|pipe\r\n# h1<script>x</script>",
+                    "--out-md",
+                    str(md_out),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_md.returncode, 0, r_md.stderr)
+            md_txt = md_out.read_text(encoding="utf-8")
+            for forbidden in ("\x1b", "\x9b", "\r", "<script>", "\n# h1"):
+                self.assertNotIn(forbidden, md_txt)
+            self.assertIn("&lt;script&gt;", md_txt)
+            self.assertIn(r"\\\|pipe", md_txt)
+
 if __name__ == "__main__":
     unittest.main()

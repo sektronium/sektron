@@ -23,4 +23,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run all 6 fail-closed gates
-        run: bash run.sh
+        run: ./run.sh
+      - name: Run v0.1.5 release & doc coherence check
+        run: python3 scripts/check_v015.py

@@ -74,8 +74,8 @@ Two things to notice:
 The pattern is one rule: **evaluate every `tools/call` with the gate before
 sending it to the server, and forward `decision.sanitized_args`.** A denied
 call never reaches the server; an allowed call never carries the reserved
-approval key. The full working client is `docs/examples/gated_client.py` —
-copy it, don't retype it. It speaks raw JSON-RPC over stdio with the
+approval key. The full working client is [`docs/examples/gated_client.py`](examples/gated_client.py) —
+download or copy it directly (no full repository clone needed; see §9), don't retype it. It speaks raw JSON-RPC over stdio with the
 standard library only, so no SDK naming drift can break it (see §11).
 
 ```python
@@ -387,12 +387,13 @@ Everything above is verifiable from the installed package alone:
 ```bash
 python3 -m venv /tmp/sektron-verify
 /tmp/sektron-verify/bin/pip install sektron-gate==0.1.4
-/tmp/sektron-verify/bin/python docs/examples/gated_client.py
+curl -fsSLO [https://raw.githubusercontent.com/sektronium/sektron/v0.1.4/docs/examples/gated_client.py](https://raw.githubusercontent.com/sektronium/sektron/v0.1.4/docs/examples/gated_client.py)
+/tmp/sektron-verify/bin/python gated_client.py
 # Expected: GATE summary: 4 ALLOW / 3 DENY (see the status note at the top)
 ```
 
-There is no published API reference page; the installed package is the
-reference. When a signature is unclear, ask it directly:
+For the full API contract, see [`docs/API-REFERENCE.md`](API-REFERENCE.md).
+You can also inspect signatures directly from the installed package:
 
 ```bash
 venv/bin/python -c "from sektron_gate import ArgConstraint; help(ArgConstraint)"

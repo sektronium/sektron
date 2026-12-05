@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -646,9 +647,11 @@ def _prefix_matches(value: str, prefix: str) -> bool:
     if "\x00" in value or "\x00" in prefix:
         return False
     if "://" not in prefix and ("/" in prefix or "\\" in prefix):
+        norm_val = value.replace("\\", "/")
+        norm_pre = prefix.replace("\\", "/")
         try:
-            p_val = Path(value).resolve()
-            p_pre = Path(prefix).resolve()
+            p_val = Path(norm_val).resolve()
+            p_pre = Path(norm_pre).resolve()
         except (OSError, ValueError):
             return False
         if prefix.endswith(("/", "\\")) or p_pre.is_dir():
@@ -657,36 +660,38 @@ def _prefix_matches(value: str, prefix: str) -> bool:
     return value.startswith(prefix)
 
 
-def _parse_constraint_path(path: str) -> tuple[tuple[str, bool], ...]:
-    """Parses and validates an ArgConstraint `path` (e.g. 'observations[].contents')."""
+def _parse_constraint_path(path: str) -> tuple[tuple[str, int], ...]:
+    """Parses and validates an ArgConstraint `path` (e.g. 'observations[].contents', 'matrix[][].v')."""
     if not isinstance(path, str) or not path:
         raise ValueError("path must be a non-empty str")
     if path.startswith(".") or path.endswith(".") or ".." in path:
         raise ValueError(f"invalid path syntax: {path!r}")
-    segments: list[tuple[str, bool]] = []
+    segments: list[tuple[str, int]] = []
     for raw_seg in path.split("."):
         if not raw_seg:
             raise ValueError(f"empty segment in path: {path!r}")
-        if raw_seg.endswith("[]"):
-            key = raw_seg[:-2]
-            if "[" in key or "]" in key:
-                raise ValueError(f"invalid bracket syntax in path segment: {raw_seg!r}")
-            segments.append((key, True))
-        else:
-            if "[" in raw_seg or "]" in raw_seg:
-                raise ValueError(f"invalid bracket syntax in path segment: {raw_seg!r}")
-            segments.append((raw_seg, False))
+        list_depth = 0
+        key = raw_seg
+        while key.endswith("[]"):
+            list_depth += 1
+            key = key[:-2]
+        if "[" in key or "]" in key:
+            raise ValueError(f"invalid bracket syntax in path segment: {raw_seg!r}")
+        if not key and list_depth == 0:
+            raise ValueError(f"empty segment in path: {path!r}")
+        segments.append((key, list_depth))
     return tuple(segments)
 
 
 def _extract_path_leaves(value: Any, path: str) -> tuple[list[Any], str | None]:
     """Traverses `value` along `path`, returning `(leaves, error)`.
 
-    Missing keys pass (branch skipped); intermediate type mismatches fail closed.
+    Missing keys pass (branch skipped) unless `path_required=True`;
+    intermediate type mismatches fail closed.
     """
     segments = _parse_constraint_path(path)
     current: list[Any] = [value]
-    for key, is_list in segments:
+    for key, list_depth in segments:
         nxt: list[Any] = []
         for item in current:
             target = item
@@ -696,10 +701,17 @@ def _extract_path_leaves(value: Any, path: str) -> tuple[list[Any], str | None]:
                 if key not in target:
                     continue
                 target = target[key]
-            if is_list:
-                if not isinstance(target, list):
-                    return [], f"path {path!r}: expected list at {key + '[]'!r}, got {type(target).__name__}"
-                nxt.extend(target)
+            if list_depth > 0:
+                layer: list[Any] = [target]
+                for depth_idx in range(list_depth):
+                    expanded: list[Any] = []
+                    for elem in layer:
+                        if not isinstance(elem, list):
+                            brackets = "[]" * (depth_idx + 1)
+                            return [], f"path {path!r}: expected list at {key + brackets!r}, got {type(elem).__name__}"
+                        expanded.extend(elem)
+                    layer = expanded
+                nxt.extend(layer)
             else:
                 nxt.append(target)
         current = nxt
@@ -727,12 +739,22 @@ class ArgConstraint:
     regex_patterns: tuple[str, ...] | None = None
     required: bool = False
     path: str | None = None
+    path_required: bool = False
 
     def __post_init__(self) -> None:
         """Fail fast at construction: invalid types or dangerous regex
         shapes raise ValueError here, never at decision time."""
+        if not isinstance(self.path_required, bool):
+            raise ValueError("path_required must be bool")
+        if self.path_required and self.path is None:
+            raise ValueError("path_required=True requires path to be set")
         if self.path is not None:
             _parse_constraint_path(self.path)
+        if (self.min_items is not None or self.max_items is not None) and self.value_types is not None:
+            if "array" not in self.value_types:
+                raise ValueError(
+                    "min_items/max_items cannot be combined with value_types that exclude 'array'"
+                )
         if self.allowed_values is not None:
             for item in self.allowed_values:
                 try:
@@ -787,6 +809,8 @@ class ArgConstraint:
             leaves, err = _extract_path_leaves(value, self.path)
             if err is not None:
                 return err
+            if self.path_required and not leaves:
+                return f"path {self.path!r}: required path yielded no values"
             for leaf in leaves:
                 leaf_err = self._validate_leaf(leaf)
                 if leaf_err is not None:
@@ -942,6 +966,7 @@ class ArgConstraint:
             regex_patterns=pats,
             required=self.required or other.required,
             path=self.path,
+            path_required=self.path_required or other.path_required,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -976,12 +1001,36 @@ class ArgConstraint:
             out["required"] = True
         if self.path is not None:
             out["path"] = self.path
+        if self.path_required:
+            out["path_required"] = True
         return out
+
+    _ALLOWED_KEYS: frozenset[str] = frozenset({
+        "allowed_values",
+        "allowed_prefixes",
+        "allowed_suffixes",
+        "min_value",
+        "max_value",
+        "exclusive_min",
+        "exclusive_max",
+        "min_length",
+        "max_length",
+        "min_items",
+        "max_items",
+        "value_types",
+        "regex_patterns",
+        "required",
+        "path",
+        "path_required",
+    })
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArgConstraint:
         if not isinstance(data, Mapping):
             raise ValueError("arg constraint must be an object")
+        unknown = set(data.keys()) - cls._ALLOWED_KEYS
+        if unknown:
+            raise ValueError(f"unknown ArgConstraint key(s): {sorted(unknown)}")
         if "allowed_values" in data and not isinstance(data["allowed_values"], list):
             raise ValueError("allowed_values must be a list")
         for key in ("allowed_prefixes", "allowed_suffixes", "regex_patterns", "value_types"):
@@ -994,6 +1043,8 @@ class ArgConstraint:
             raise ValueError("required must be bool")
         if "path" in data and data["path"] is not None and not isinstance(data["path"], str):
             raise ValueError("path must be str")
+        if "path_required" in data and not isinstance(data["path_required"], bool):
+            raise ValueError("path_required must be bool")
         return cls(
             allowed_values=tuple(data["allowed_values"]) if "allowed_values" in data else None,
             allowed_prefixes=tuple(data["allowed_prefixes"]) if "allowed_prefixes" in data else None,
@@ -1010,6 +1061,7 @@ class ArgConstraint:
             regex_patterns=tuple(data["regex_patterns"]) if "regex_patterns" in data else None,
             required=bool(data.get("required", False)),
             path=data.get("path"),
+            path_required=bool(data.get("path_required", False)),
         )
 
 
@@ -1024,6 +1076,40 @@ class Policy:
     human_gate_tools: frozenset[str] = field(default_factory=frozenset)
     max_payload_bytes: int = 1_048_576  # 1 MiB
     strict_args_tools: frozenset[str] = field(default_factory=frozenset)
+
+    _ALLOWED_JSON_KEYS: frozenset[str] = frozenset({
+        "deny_all",
+        "denylist",
+        "allowlist",
+        "arg_constraints",
+        "human_gate_tools",
+        "max_payload_bytes",
+        "strict_args_tools",
+    })
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.deny_all, bool):
+            raise ValueError("deny_all must be bool")
+        for attr in ("denylist", "allowlist", "human_gate_tools", "strict_args_tools"):
+            val = getattr(self, attr)
+            if isinstance(val, (str, bytes)):
+                raise ValueError(f"{attr} must be an iterable of str, not {type(val).__name__}")
+            if not isinstance(val, frozenset):
+                try:
+                    coerced = frozenset(val)
+                except TypeError as exc:
+                    raise ValueError(f"{attr} must be an iterable of str") from exc
+                if not all(isinstance(x, str) for x in coerced):
+                    raise ValueError(f"{attr} must contain only str")
+                object.__setattr__(self, attr, coerced)
+            elif not all(isinstance(x, str) for x in val):
+                raise ValueError(f"{attr} must contain only str")
+        if (
+            isinstance(self.max_payload_bytes, bool)
+            or not isinstance(self.max_payload_bytes, int)
+            or self.max_payload_bytes <= 0
+        ):
+            raise ValueError("max_payload_bytes must be a positive int")
 
     def compose(self, other: Policy) -> Policy:
         """Monotone lattice meet: the composed policy never loosens either input."""
@@ -1093,6 +1179,9 @@ class Policy:
         data = json.loads(raw, object_pairs_hook=_no_duplicate_keys)
         if not isinstance(data, dict):
             raise ValueError("policy JSON must be an object")
+        unknown = set(data.keys()) - cls._ALLOWED_JSON_KEYS
+        if unknown:
+            raise ValueError(f"unknown policy key(s): {sorted(unknown)}")
         if not isinstance(data.get("deny_all", False), bool):
             raise ValueError("deny_all must be bool")
         for key in ("denylist", "allowlist", "human_gate_tools", "strict_args_tools"):
@@ -1100,8 +1189,8 @@ class Policy:
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 raise ValueError(f"{key} must be a list of str")
         max_payload = data.get("max_payload_bytes", 1_048_576)
-        if isinstance(max_payload, bool) or not isinstance(max_payload, int) or max_payload < 0:
-            raise ValueError("max_payload_bytes must be a non-negative int")
+        if isinstance(max_payload, bool) or not isinstance(max_payload, int) or max_payload <= 0:
+            raise ValueError("max_payload_bytes must be a positive int")
         raw_constraints = data.get("arg_constraints", {})
         if not isinstance(raw_constraints, dict):
             raise ValueError("arg_constraints must be an object")
@@ -1161,11 +1250,13 @@ class GateEngine:
         *,
         approval_token: str | None = None,
     ) -> Decision:
-        cleaned_args: dict[str, Any] | None = (
-            {k: v for k, v in arguments.items() if k != APPROVAL_SMUGGLE_KEY}
-            if isinstance(arguments, Mapping)
-            else None
-        )
+        cleaned_args: dict[str, Any] | None = None
+        if isinstance(arguments, Mapping):
+            raw_clean = {k: v for k, v in arguments.items() if k != APPROVAL_SMUGGLE_KEY}
+            try:
+                cleaned_args = copy.deepcopy(raw_clean)
+            except Exception:
+                cleaned_args = raw_clean
 
         # Stage 1: deny_all kill-switch
         if self.policy.deny_all:

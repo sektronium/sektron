@@ -1,4 +1,4 @@
-# Security Fixes Ledger (`v0.1.0` → `v0.1.3`)
+# Security Fixes Ledger (`v0.1.0` → `v0.1.5`)
 
 Every security fix in `sektron` is recorded using a fixed 6-field structure so engineers, TPRM reviewers, and auditors can verify what broke, what invariant replaced it, how regression is proven, and where the fix stops.
 
@@ -95,3 +95,16 @@ Every security fix in `sektron` is recorded using a fixed 6-field structure so e
 - **Regression proof:** `TestRunCtk.test_v013_w9a1_w9a4_and_duplicate_key_adapter` + `24/24` CTK smoke run.
 - **Declared limit:** Numeric normalization (`BF-06`, `CTK-049`/`050`) remains deferred to `v0.2.0`.
 
+### `SEK-2026-014` · `SUR-001`, `SUR-002` (`CWE-20` / `CWE-436`) · Medium · Fixed in `v0.1.4`
+- **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py` (`Decision.sanitized_args`, `ArgConstraint.path`, `_parse_constraint_path`, `_extract_path_leaves`)
+- **Failure before fix:** `GateEngine.evaluate()` stripped the top-level reserved `_sektron_approval` key internally but did not expose sanitized arguments on `Decision`, causing compliant integrations to forward the reserved key downstream (`SUR-001`); and `ArgConstraint` only constrained top-level arguments, leaving nested list/dict payloads such as `observations[].contents` uninspected (`SUR-002`).
+- **Invariant enforced:** Every `Decision` carries `sanitized_args` (mapping minus `_sektron_approval`, or `None` for non-mappings) and `ArgConstraint(path=...)` evaluates leaf values along dot/bracket paths with monotone `compose()` preservation.
+- **Regression proof:** `TestSur001SanitizedArgs` (`test_sur001.py`) and `TestSur002NestedPathConstraint` (`test_sur002.py`).
+- **Declared limit:** `SUR-003` (semantic content inspection) and `SUR-004` (async timeout/queue concurrency) remain explicit non-goals documented in `docs/LIMITS.md`.
+
+### `SEK-2026-015` · `BF-01`, `BF-04`, `BF-06`, `BF-16`, `BF-30` (`CWE-20` / `CWE-22` / `CWE-117`) · Medium · Fixed in `v0.1.5`
+- **Surface:** `packages/sektron-gate/src/sektron_gate/policy.py`, `packages/sektron-gate/src/sektron_gate/canonical.py`, `tools/sektron-mcp/sektron_mcp.py`, `tools/sektron-ctk/run_ctk.py`
+- **Failure before fix:** Adversarial probing (Batteries 1–5) identified 12 fail-closed gaps: missing leaves/empty lists silently passed `ArgConstraint(path=...)` (`P1`); multi-dimensional list paths (`matrix[][].v`) were rejected by the path parser (`P2b`); `min_items`/`max_items` did not fail-fast when `value_types` excluded `"array"` (`P3`); `sanitized_args` shared mutable nested references with caller input (`P4`); unknown keys in `Policy.from_json`/`ArgConstraint.from_dict` were ignored (`P12`); non-positive `max_payload_bytes` was accepted (`P13`); non-`frozenset` iterables passed to `Policy(...)` raised `TypeError` in `compose()` (`P15`); `canonical_json` serialized `-0.0` differently from `0.0` (`P20`); `_prefix_matches` permitted backslash traversal (`/safe/..\..\etc\passwd`) on POSIX (`P21`); `sektron-mcp` Markdown escaping leaked raw HTML, C1 control bytes (`0x7F`–`0x9F`), and `\|` pipe bypasses (`M2`); and `sektron-ctk` accepted duplicate JSON keys in `expected_verdicts.json` (`C5`) and interpolated untrusted report fields into Markdown unescaped (`C6a`).
+- **Invariant enforced:** Added opt-in `path_required=True`, nested `[][]` path parsing, fail-fast items/type validation, `copy.deepcopy` isolation on `sanitized_args`, strict unknown-key rejection on JSON load, positive `max_payload_bytes`, `frozenset` coercion in `Policy.__post_init__`, RFC 8785 `-0.0` → `0.0` canonical normalization, `\` → `/` path normalization before `Path.resolve()`, C0/C1/HTML/backslash-pipe escaping in both `sektron-mcp` and `sektron-ctk` Markdown renderers, and `object_pairs_hook` duplicate-key rejection on `expected_verdicts.json`.
+- **Regression proof:** `TestV015HardeningEdges` (`test_v015_edges.py`), `TestSektronMcpHarness.test_v015_m2_markdown_blocks_html_c1_and_escaped_pipe_bypass`, and `TestRunCtk.test_v015_c5_duplicate_keys_in_manifest_rejected_and_c6_markdown_sanitized`.
+- **Declared limit:** `path_required` defaults to `False` for backwards compatibility with `v0.1.4` optional-key schemas; local filesystem path resolution does not observe remote server symlinks.

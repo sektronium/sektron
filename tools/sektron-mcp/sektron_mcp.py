@@ -144,7 +144,7 @@ class McpProc:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "sektron-mcp", "version": "0.1.4"},
+                "clientInfo": {"name": "sektron-mcp", "version": "0.1.5"},
             },
         )
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -435,16 +435,24 @@ def _md_escape(val: Any) -> str:
     """Escapes server-controlled text for Markdown tables/lines (L-04, BF-16)."""
     s = str(val)
     s = s.replace("\r", " ").replace("\n", " ")
-    s = "".join(ch if ord(ch) >= 32 else " " for ch in s)
-    s = s.replace("|", "\\|").replace("`", "\\`")
+    s = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in s)
+    s = (
+        s.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
     return s
 
 
 def _md_code(val: Any) -> str:
     """Formats a server-controlled token safely inside a Markdown inline code span (L-04)."""
     s = str(val).replace("\r", " ").replace("\n", " ")
-    s = "".join(ch if ord(ch) >= 32 else " " for ch in s)
-    s = s.replace("`", "'").replace("|", "\\|")
+    s = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in s)
+    s = s.replace("\\", "\\\\").replace("`", "'").replace("|", "\\|")
     return f"`{s}`"
 
 

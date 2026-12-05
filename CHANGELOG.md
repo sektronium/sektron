@@ -4,6 +4,23 @@ All notable changes to `sektron` are documented in this file.
 This repository follows [Semantic Versioning](https://semver.org/) and [Keep a Changelog](https://keepachangelog.com/).
 Detailed per-finding security records (root cause, regression proof, and declared limits) live in [`docs/SECURITY_FIXES.md`](docs/SECURITY_FIXES.md) and map directly to [`docs/TAXONOMY.md`](docs/TAXONOMY.md).
 
+## `v0.1.5` — 2026-12-05
+
+Adversarial hardening across `sektron-gate`, `sektron-mcp`, and `sektron-ctk` (Batteries 1–5, `SEK-2026-015`), plus documentation/CI coherence fixes (G2/G3/G4). Smoke corpus unchanged (`24/24`, `sektron-ctk-v0.1.3-smoke`).
+
+### Hardening (`SEK-2026-015`, 12 fail-closed fixes)
+- **`sektron-gate` (`policy.py`):** added `ArgConstraint.path_required` (`P1`); fixed multi-dimensional bracket parsing `matrix[][].v` (`P2b`); enforced fail-fast validation for `min_items`/`max_items` vs `value_types` (`P3`); isolated `Decision.sanitized_args` via `copy.deepcopy` (`P4`); rejected unknown keys in `Policy.from_json` and `ArgConstraint.from_dict` (`P12`); required `max_payload_bytes > 0` (`P13`); normalized iterable fields to `frozenset` in `Policy.__post_init__` (`P15`); normalized `\` → `/` before `Path.resolve()` in `_prefix_matches` to block backslash traversal (`P21`).
+- **`sektron-gate` (`canonical.py`):** normalized `-0.0` → `0.0` recursively before serialization (`P20`, RFC 8785 / JCS alignment) so `args_digest` never diverges on signed zero.
+- **`sektron-mcp` (`sektron_mcp.py`):** hardened `_md_escape` and `_md_code` against raw HTML (`<script>`, `<img>`), C1/DEL control characters (`0x7F`–`0x9F`), Markdown links, and `\|` table-break bypasses (`M2`).
+- **`sektron-ctk` (`run_ctk.py`):** rejected duplicate JSON keys in `expected_verdicts.json` fail-closed via `object_pairs_hook` (`C5`) and escaped all untrusted fields in `render_markdown` (`C6a`).
+
+### Documentation, CI & Delivery Coherence (G2 / G3 / G4)
+- Fixed `run.sh` executable bit in Git (`100755`) so `./run.sh` succeeds directly without `exit 126`, and wired `python3 scripts/check_v015.py` into `.github/workflows/ci.yml`.
+- Resolved `README.md` count/version drifts (`19/19` → `24/24`, Taxonomy `v1.2`/`31/31` → `v1.3`/`36` classes, `SEK-2026-001`–`SEK-2026-015`) and replaced all 5 literal `?` placeholders with proper separators.
+- Updated `tools/sektron-ctk/README.md` to reflect the `24/24` smoke corpus without publishing sealed-corpus size, fixed `docs/TUTORIAL-MCP.md` §3/§9 (`API-REFERENCE.md` link + standalone `gated_client.py` fetch), and recorded `SEK-2026-014`/`SEK-2026-015` in `docs/SECURITY_FIXES.md`.
+- Replaced `scripts/check_v014.py` with `scripts/check_v015.py`, enforcing live README numeric/version coherence, literal `?` placeholder rejection, `run.sh` executable permission, and hard `SUR-001`/`SUR-002`/`v0.1.5` code invariants.
+- Unchanged declared limits: `SUR-003` (semantic content inspection) and `SUR-004` (async timeout/queue concurrency) remain documented non-goals in `docs/LIMITS.md`.
+
 ## `v0.1.4` — 2026-12-05
 
 Real-use suite of `v0.1.3` (`~/workspace/tools/naive_suite/RELATORIO-SUITE-USO-REAL.md`):
